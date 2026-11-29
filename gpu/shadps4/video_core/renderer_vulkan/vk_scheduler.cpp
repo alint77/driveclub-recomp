@@ -4,6 +4,7 @@
 
 #include "bbport_frame_info.h"
 #include "bbport_cpu.h"
+#include "bbport_nvtx.h"
 #include <thread>
 #include <algorithm>
 #include <cstdio>
@@ -45,6 +46,11 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
         record_chunk = AcquireChunk();
         recorder_thread = std::jthread(std::bind_front(&Scheduler::RecorderThread, this));
         recording_threaded = true;
+        // bbport: BB_ASYNC_SUBMIT (default on, =0 off): FlushAsync() (the long-batch flushes) submits on
+        // the recording thread; the thread that recorded the draws goes on with the next ones. Eight-car rain
+        // race, 4 pairs x 10 s with constant reuse on: +6.8% FPS (4/4), p99 -5%, no frame over 33 ms either way.
+        const char* async = std::getenv("BB_ASYNC_SUBMIT");
+        async_submit = !(async && async[0] == '0');
     }
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
@@ -236,7 +242,7 @@ std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
 
 void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
     if (!IsRecordingDeferred()) {
-        WaitHostCopies();
+        WaitHostCopies(6);
         signal();
         return;
     }
@@ -258,6 +264,7 @@ void Scheduler::WaitDeferredSignals() {
         return;
     }
     BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
+    BB_NVTX_SCOPE(BbNvtx::WaitSignals);
     KickRecording(true);
     while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
         // Helps the copy threads the signals wait for.
@@ -266,8 +273,12 @@ void Scheduler::WaitDeferredSignals() {
     }
 }
 
-void Scheduler::WaitHostCopies() {
+void Scheduler::WaitHostCopies(u32 site) {
+    // Profiling: payload = caller (0 submission, 1 WriteData, 2 end of shader, 3 compute ReleaseMem, 4 end of
+    // pipe, 5 compute WriteData/ReleaseMem in the compute ring, 6 SignalAfterHostCopies without deferral).
+    BB_NVTX_SCOPE(BbNvtx::SubmitHostCopies, site);
     if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
+        BB_NVTX_SCOPE(BbNvtx::HostCopiesRecorder);
         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
         if constexpr (BB_DIAGNOSTICS) BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         KickRecording(true);
@@ -276,6 +287,7 @@ void Scheduler::WaitHostCopies() {
         }
     }
     BbStats::WaitTimer timer{BbStats::copy_threads_wait_ns};
+    const BbNvtx::Scope pool_range{BB_NVTX && BbCopy::Busy() ? BbNvtx::HostCopiesPool : BbNvtx::Count};
     BbCopy::WaitAsync();
 }
 
@@ -324,6 +336,7 @@ void Scheduler::SyncRecording() {
     BbStats::WaitTimer timer{BbStats::sync_recording_ns};
     std::unique_lock lk{recorder_mutex};
     if (!recorder_queue.empty() || recorder_busy) {
+        BB_NVTX_SCOPE(BbNvtx::SubmitSyncRecording, recorder_queue.size());
         recorder_sync_waiting = true;
         recorder_idle_cv.wait(lk, [this] { return recorder_queue.empty() && !recorder_busy; });
         recorder_sync_waiting = false;
@@ -364,8 +377,13 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             queued_chunks.store(recorder_queue.size(), std::memory_order_release);
             recorder_busy = true;
         }
-        // current_cmdbuf only changes after SyncRecording(), which waits for this thread.
-        chunk->Execute(current_cmdbuf);
+        // current_cmdbuf changes on this thread (a submission FlushAsync queued begins the next
+        // buffer mid-chunk: Execute reads it for each command), or elsewhere only after
+        // SyncRecording(), which waits for this thread.
+        {
+            BB_NVTX_SCOPE(BbNvtx::RecExecute, chunk->Size());
+            chunk->Execute(current_cmdbuf);
+        }
         {
             std::scoped_lock lk{recorder_mutex};
             free_chunks.push_back(std::move(chunk));
@@ -418,6 +436,8 @@ void Scheduler::Wait(u64 tick, u32 site) {
     }
     BbStats::WaitTimer timer{BbStats::tick_wait_ns};
     BbStats::WaitTimer site_timer{BbStats::wait_site_ns[site & 7]};
+    // Payload: call site (0 other, 1 buffer watch, 2 fault buffer, 3 present pacing, 4 Finish, 5 WaitSubmitted).
+    BB_NVTX_SCOPE(BbNvtx::WaitTick, site);
     work_semaphore.Wait(tick);
 }
 
@@ -469,7 +489,7 @@ void Scheduler::SetSubmissionFrameId(u64 frame_id) {
     Reflex::SetRecordingFrameId(recording_id.RecordingId());
 }
 
-void Scheduler::AllocateWorkerCommandBuffers() {
+void Scheduler::BeginRecordingState() {
     // bbport: while a top-level graphics submission owns the recording identity, every
     // command buffer allocated for it keeps that captured identity. Only a scheduler that
     // never captured one (presenter blits, compute, initialization) reads the live counter.
@@ -478,16 +498,23 @@ void Scheduler::AllocateWorkerCommandBuffers() {
     recording_id.Allocate(Reflex::CurrentSimFrameId());
     Reflex::SetRecordingFrameId(recording_id.RecordingId());
     has_recorded_work = false;
-
-    const vk::CommandBufferBeginInfo begin_info = {
-        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
-    };
-
-    current_cmdbuf = command_pool.Commit();
-    Check(current_cmdbuf.begin(begin_info));
+    InvalidateGraphicsPushDescriptors();
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
+}
+
+void Scheduler::BeginCommandBuffer() {
+    const vk::CommandBufferBeginInfo begin_info = {
+        .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
+    };
+    current_cmdbuf = command_pool.Commit();
+    Check(current_cmdbuf.begin(begin_info));
+}
+
+void Scheduler::AllocateWorkerCommandBuffers() {
+    BeginRecordingState();
+    BeginCommandBuffer();
 
 #if TRACY_GPU_ENABLED
     auto* profiler_ctx = instance.GetProfilerContext();
@@ -500,8 +527,92 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 #endif
 }
 
-void Scheduler::SubmitExecution(SubmitInfo& info) {
+void Scheduler::QueueSubmission(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value,
+                                bool read_barrier, u64 reflex_id, bool out_of_band,
+                                bool present_queue) {
+    if (read_barrier) {
+        const vk::MemoryBarrier2 barrier = {
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
+            .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &barrier,
+        });
+    }
+    Check(cmdbuf.end());
+
+    const vk::Semaphore timeline = work_semaphore.Handle();
+    info.AddSignal(timeline, signal_value);
+
+    static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
+        vk::PipelineStageFlagBits::eAllCommands,
+        vk::PipelineStageFlagBits::eColorAttachmentOutput,
+    };
+
+    const vk::TimelineSemaphoreSubmitInfo timeline_si = {
+        .waitSemaphoreValueCount = info.num_wait_semas,
+        .pWaitSemaphoreValues = info.wait_ticks.data(),
+        .signalSemaphoreValueCount = info.num_signal_semas,
+        .pSignalSemaphoreValues = info.signal_ticks.data(),
+    };
+
+    VkLatencySubmissionPresentIdNV attribution{};
+    u64 submit_reflex_id = reflex_id;
+    vk::SubmitInfo submit_info = {
+        .pNext = &timeline_si,
+        .waitSemaphoreCount = info.num_wait_semas,
+        .pWaitSemaphores = info.wait_semas.data(),
+        .pWaitDstStageMask = wait_stage_masks.data(),
+        .commandBufferCount = 1U,
+        .pCommandBuffers = &cmdbuf,
+        .signalSemaphoreCount = info.num_signal_semas,
+        .pSignalSemaphores = info.signal_semas.data(),
+    };
+
+    const auto queue = present_queue ? instance.GetPresentQueue() : instance.GetGraphicsQueue();
+    // bbport: the queue lock covers the queue calls only (and the latency markers around them, so
+    // their order is the queue's). Held across SyncRecording() it would deadlock with a submission
+    // the recording thread runs (FlushAsync), which takes it too.
     std::scoped_lock lk{submit_mutex};
+    const bool trace_reflex = submit_reflex_id && instance.IsReflexSupported() &&
+        !(Reflex::UsesMarkerAttribution() && queue != instance.GetGraphicsQueue());
+    if (trace_reflex) {
+        // Presentation blits share the graphics queue. Their regular frame ID
+        // would replace game-render attribution with a tiny copy submission.
+        const auto attributed = Reflex::PrepareSubmit(queue,
+            out_of_band ? 0 : submit_reflex_id, submit_info, attribution);
+        if (!out_of_band) submit_reflex_id = attributed;
+        if (out_of_band) {
+            Reflex::OnForeignSubmitBegin(submit_reflex_id);
+        } else {
+            Reflex::OnRenderSubmitBegin(submit_reflex_id);
+        }
+    }
+
+    ImGui::Core::TextureManager::Submit();
+    decltype(queue.submit(submit_info, info.fence)) submit_result;
+    {
+        BB_NVTX_SCOPE(BbNvtx::QueueSubmit);
+        submit_result = queue.submit(submit_info, info.fence);
+    }
+    if (submit_result == vk::Result::eErrorDeviceLost) {
+        instance.LogDeviceLost();
+    }
+    if (trace_reflex && submit_reflex_id) {
+        if (out_of_band) {
+            Reflex::OnForeignSubmitEnd(submit_reflex_id);
+        } else {
+            Reflex::OnRenderSubmitEnd(submit_reflex_id);
+        }
+    }
+    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+}
+
+void Scheduler::SubmitExecution(SubmitInfo& info) {
+    BB_NVTX_SCOPE(BbNvtx::Submit);
     const u64 signal_value = work_semaphore.NextTick();
 
 #if TRACY_GPU_ENABLED
@@ -524,86 +635,65 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
         // Until the next submission's first timestamp: mostly the GPU waiting for it.
         profiler->Mark(0x5B317ull, [] { return std::string{"(between submissions: GPU idle)"}; });
     }
+    // Also runs the submissions FlushAsync() queued before this one: the queue gets them in order.
     SyncRecording();
     // Guest memory copies into staging read by this submission (copy threads).
     WaitHostCopies();
-    if (host_read_barrier.exchange(false, std::memory_order_relaxed)) {
-        const vk::MemoryBarrier2 barrier = {
-            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-            .dstStageMask = vk::PipelineStageFlagBits2::eHost,
-            .dstAccessMask = vk::AccessFlagBits2::eHostRead,
-        };
-        current_cmdbuf.pipelineBarrier2(vk::DependencyInfo{
-            .memoryBarrierCount = 1,
-            .pMemoryBarriers = &barrier,
-        });
-    }
-    Check(current_cmdbuf.end());
-
-    const vk::Semaphore timeline = work_semaphore.Handle();
-    info.AddSignal(timeline, signal_value);
-
-    static constexpr std::array<vk::PipelineStageFlags, 2> wait_stage_masks = {
-        vk::PipelineStageFlagBits::eAllCommands,
-        vk::PipelineStageFlagBits::eColorAttachmentOutput,
-    };
-
-
-    const vk::TimelineSemaphoreSubmitInfo timeline_si = {
-        .waitSemaphoreValueCount = info.num_wait_semas,
-        .pWaitSemaphoreValues = info.wait_ticks.data(),
-        .signalSemaphoreValueCount = info.num_signal_semas,
-        .pSignalSemaphoreValues = info.signal_ticks.data(),
-    };
-
-    VkLatencySubmissionPresentIdNV attribution{};
-    u64 submit_reflex_id = recording_id.RecordingId();
-    vk::SubmitInfo submit_info = {
-        .pNext = &timeline_si,
-        .waitSemaphoreCount = info.num_wait_semas,
-        .pWaitSemaphores = info.wait_semas.data(),
-        .pWaitDstStageMask = wait_stage_masks.data(),
-        .commandBufferCount = 1U,
-        .pCommandBuffers = &current_cmdbuf,
-        .signalSemaphoreCount = info.num_signal_semas,
-        .pSignalSemaphores = info.signal_semas.data(),
-    };
-
-    const auto queue = use_present_queue ? instance.GetPresentQueue() : instance.GetGraphicsQueue();
-    const bool trace_reflex = submit_reflex_id && instance.IsReflexSupported() &&
-        !(Reflex::UsesMarkerAttribution() && queue != instance.GetGraphicsQueue());
-    if (trace_reflex) {
-        // Presentation blits share the graphics queue. Their regular frame ID
-        // would replace game-render attribution with a tiny copy submission.
-        const auto attributed = Reflex::PrepareSubmit(queue,
-            is_out_of_band ? 0 : submit_reflex_id, submit_info, attribution);
-        if (!is_out_of_band) submit_reflex_id = attributed;
-        if (is_out_of_band) {
-            Reflex::OnForeignSubmitBegin(submit_reflex_id);
-        } else {
-            Reflex::OnRenderSubmitBegin(submit_reflex_id);
-        }
-    }
-
-    ImGui::Core::TextureManager::Submit();
-    auto submit_result = queue.submit(submit_info, info.fence);
-    if (submit_result == vk::Result::eErrorDeviceLost) {
-        instance.LogDeviceLost();
-    }
-    if (trace_reflex && submit_reflex_id) {
-        if (is_out_of_band) {
-            Reflex::OnForeignSubmitEnd(submit_reflex_id);
-        } else {
-            Reflex::OnRenderSubmitEnd(submit_reflex_id);
-        }
-    }
-    ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
+    const bool read_barrier = host_read_barrier.exchange(false, std::memory_order_relaxed);
+    QueueSubmission(current_cmdbuf, info, signal_value, read_barrier, recording_id.RecordingId(),
+                    is_out_of_band, use_present_queue);
 
     work_semaphore.Refresh();
     AllocateWorkerCommandBuffers();
 
     // Apply pending operations
+    PopPendingOperations();
+}
+
+void Scheduler::FlushAsync() {
+    if (!async_submit || !IsRecordingDeferred()) {
+        Flush();
+        return;
+    }
+    BB_NVTX_SCOPE(BbNvtx::SubmitQueued);
+    // As SubmitExecution up to the submission itself: the tick first (on_submit reads it), then
+    // the commands that end the buffer, all on this thread.
+    const u64 signal_value = work_semaphore.NextTick();
+    SubmitInfo info{};
+    if (on_submit) {
+        on_submit(info);
+    }
+    EndRendering();
+    BbCopy::FlushBatch();
+    if (auto* profiler = GpuProfiler::Get(); profiler && profiler->Records(this)) {
+        profiler->Mark(0x5B317ull, [] { return std::string{"(between submissions: GPU idle)"}; });
+    }
+    const bool read_barrier = host_read_barrier.exchange(false, std::memory_order_relaxed);
+    // The submission is a command of its own, after the buffer's last one: the recording thread ends
+    // the buffer, submits it and begins the next, which the commands recorded after this one go into
+    // (RecordChunk::Execute reads current_cmdbuf again for each command). If on_submit switched to
+    // direct recording, Record() runs it here and now, which is the synchronous submission.
+    Record([this, info, signal_value, read_barrier, reflex_id = recording_id.RecordingId(),
+            out_of_band = is_out_of_band,
+            present_queue = use_present_queue](vk::CommandBuffer cmdbuf) mutable {
+        BB_NVTX_SCOPE(BbNvtx::RecSubmit);
+        {
+            // This submission's guest memory copies: the recording thread ran its own
+            // (RecordHostCopy) before this command; the copy threads' are waited for here. This
+            // also waits for copies started after the submission was queued: later, never earlier.
+            BB_NVTX_SCOPE(BbNvtx::SubmitHostCopies);
+            BbCopy::WaitAsync();
+        }
+        QueueSubmission(cmdbuf, info, signal_value, read_barrier, reflex_id, out_of_band,
+                        present_queue);
+        work_semaphore.Refresh();
+        // Command buffers are allocated and begun on the thread that records into them: a command
+        // pool is externally synchronized, and this thread may be recording from it now.
+        BeginCommandBuffer();
+    });
+    KickRecording(true);
+    // The next buffer's recording state belongs to this thread.
+    BeginRecordingState();
     PopPendingOperations();
 }
 

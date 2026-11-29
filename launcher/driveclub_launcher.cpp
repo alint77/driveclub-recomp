@@ -396,6 +396,7 @@ int online_saved = 0;             // "Online play" choice, from "online=" in lau
 int g_nr_sub[5] = {-1, -1, -1, -1, -1}, nr_saved[5] = {0, 0, 0, 100, 100};  // neural model, style, stage, strength %, input size %; launcher.ini neural_model= neural_style= neural_stage= neural_strength= neural_scale=
 int g_neural = -1, neural_saved = 0;  // "Neural rendering" toggle (BB_NEURAL), shown when nvngx_dlssnr.dll is in the runtime folder; launcher.ini neural=
 int g_fsrver = -1, fsrver_saved = 0;  // "FSR version" row (BB_UPSCALER fsr3 / fsr4); launcher.ini fsrver=
+int g_dlss_model = -1, dlss_model_saved = 0;  // "DLSS model" row (BB_DLSS_MODEL: auto / e / k / l / m); launcher.ini dlss_model=
 int g_fgpace = -1, fgpace_saved = 0;  // "Frame generation pacing" row (BB_FG_PACING=gpu); launcher.ini fgpace=
 int g_reflex = -1, reflex_saved = 0;  // "NVIDIA Reflex" row (BB_REFLEX); launcher.ini reflex=
 int g_raindrop_res = -1, raindrop_res_saved = 1;                // "Droplet resolution" (BB_RAINDROP_RES: 1 / 2); launcher.ini raindrop_res=
@@ -556,7 +557,7 @@ std::vector<std::wstring> g_user_env;
 void SnapshotUserEnv() {
   for (const wchar_t* name : {L"BB_FPS_LIMIT", L"BB_PRESENT_MODE", L"BB_LANGUAGE", L"BB_AA_SCALE", L"BB_AA", L"BB_FRAME_GEN", L"BB_FRAME_GEN_MULTIPLIER", L"BB_FRAME_GEN_AUTO",
                              L"BB_TEXTURE_REPETITION", L"BB_GEARBOX", L"BB_BRAKE_ASSIST", L"BB_HARDCORE", L"BB_WHEEL_ASSIST",
-                             L"BB_RAINDROP_RES", L"BB_RAINDROP_HQ_FMT", L"BB_SAMPLE_LOCATIONS"}) {
+                             L"BB_RAINDROP_RES", L"BB_RAINDROP_HQ_FMT", L"BB_SAMPLE_LOCATIONS", L"BB_DLSS_MODEL"}) {
 
     if (GetEnvironmentVariableW(name, nullptr, 0) != 0) g_user_env.push_back(name);
   }
@@ -612,6 +613,7 @@ bool RowHidden(const Ctl& c) {
   for (int s : g_nr_sub)
     if (s >= 0 && &c == &g_c[s]) return g_neural < 0 || g_c[g_neural].sel != 1 || !Exists(g_runtime + L"\\nvngx_dlssnr.dll");
   if (g_fsrver >= 0 && &c == &g_c[g_fsrver]) return g_aa >= 0 && g_c[g_aa].sel != 1;   // only with FSR as the anti-aliasing
+  if (g_dlss_model >= 0 && &c == &g_c[g_dlss_model]) return g_aa >= 0 && g_c[g_aa].sel != 2; // only with DLSS as the anti-aliasing
   if (g_ffb_wave >= 0 && &c == &g_c[g_ffb_wave]) return PhysicsChosen();   // the physics model has no vibrations
   if ((g_up >= 0 && &c == &g_c[g_up]) || (g_sharp >= 0 && &c == &g_c[g_sharp])) return g_aa >= 0 && g_c[g_aa].sel == 0;
   if (g_inres >= 0 && &c == &g_c[g_inres]) return UpscaleActive();
@@ -1407,6 +1409,13 @@ void BuildModel() {
   g_fsrver = seg(L"FSR version",
                  L"Which FSR the Anti-aliasing and Upscaling rows use when you pick FSR. FSR 3.1 works on any graphics card. FSR 4 (INT8) is the first FSR 4 model in its 8-bit form: sharper than FSR 3.1, runs on Radeon RX 6000 and newer, GeForce RTX and Intel Arc, and costs more per frame. FSR 4.1 (Radeon) is AMD's own newest FSR 4.1.2 through its FSR SDK 2.4 DLLs, for Radeon RX 6000 and newer and Ryzen AI; it needs a recent Radeon driver (AMD's two DLLs for it are included). Anything that cannot run falls back to the next one down.",
                  {L"FSR 3.1", L"FSR 4 (INT8)", L"FSR 4.1 (Radeon)"}, {"@fsrver", "", ""}, 0);
+  g_dlss_model = seg(L"DLSS model",
+                     L"Which NVIDIA DLSS neural model runs when DLSS (RTX) is selected.\n"
+                     L"\x2022 Auto: driver/runtime default.\n"
+                     L"\x2022 CNN (Preset E): fast CNN model — recommended for RTX 20/30 cards.\n"
+                     L"\x2022 Transformer (K / L / M): sharper Transformer models, heavier on Turing/Ampere.",
+                     {L"Auto", L"CNN (Preset E)", L"Transformer (K)", L"Transformer (L)", L"Transformer (M)"},
+                     {"@dlss_model", "", "", "", ""}, 0);
   {
     Ctl c{L"Sharpness", L"How crisp the picture looks with DLSS or FSR.\n"
                         L"\x2022 0: no sharpening.\n"
@@ -1821,7 +1830,7 @@ void BuildModel() {
   if (g_reflex >= 0) g_cards.back().ctls.push_back(g_reflex);
   if (g_fgpace >= 0) g_cards.back().ctls.push_back(g_fgpace);
   g_cards.push_back({L"RESOLUTION AND WINDOW", {outres, inres, aspect, g_gfx[kGfxDynres], full}, 0, kTabGraphics});
-  g_cards.push_back({L"ANTI-ALIASING", {g_aa, g_up, g_fsrver, g_sharp, g_aniso}, 0, kTabGraphics});
+  g_cards.push_back({L"ANTI-ALIASING", {g_aa, g_up, g_fsrver, g_dlss_model, g_sharp, g_aniso}, 0, kTabGraphics});
   g_cards.push_back({L"HDR", {g_hdr, g_hdr_paper, g_hdr_peak}, 0, kTabGraphics});
   g_cards.push_back({L"PICTURE", {g_picture[0], g_picture[1], g_picture[2]}, 0, kTabGraphics,
                      L"For SDR. With HDR on, use HDR brightness.\nIn game: Page Up / Page Down change the brightness; F4 picks contrast or gamma."});
@@ -1978,6 +1987,7 @@ void LoadSettings() {
     if (line.rfind("reflex=", 0) == 0) reflex_saved = atoi(line.substr(7).c_str());
     if (line.rfind("fgpace=", 0) == 0) fgpace_saved = atoi(line.substr(7).c_str());
     if (line.rfind("fsrver=", 0) == 0) fsrver_saved = atoi(line.substr(7).c_str());
+    if (line.rfind("dlss_model=", 0) == 0) dlss_model_saved = atoi(line.substr(11).c_str());
     if (line.rfind("neural=", 0) == 0) neural_saved = atoi(line.substr(7).c_str());
     static const char* const nr_keys[5] = {"neural_model=", "neural_style=", "neural_stage=", "neural_strength=", "neural_scale="};
     for (int k = 0; k < 5; ++k)
@@ -2197,6 +2207,7 @@ void LoadSettings() {
   if (g_reflex >= 0 && reflex_saved >= 0 && reflex_saved <= 2) g_c[g_reflex].sel = reflex_saved;
   if (g_fgpace >= 0) g_c[g_fgpace].sel = fgpace_saved == 1 ? 1 : 0;
   if (g_fsrver >= 0 && fsrver_saved >= 0 && fsrver_saved <= 2) g_c[g_fsrver].sel = fsrver_saved;
+  if (g_dlss_model >= 0 && dlss_model_saved >= 0 && dlss_model_saved <= 4) g_c[g_dlss_model].sel = dlss_model_saved;
   if (g_neural >= 0) g_c[g_neural].sel = neural_saved == 1 ? 1 : 0;
   for (int k = 0; k < 5; ++k)
     if (g_nr_sub[k] >= 0) g_c[g_nr_sub[k]].sel = (std::clamp)(nr_saved[k], k == 4 ? 25 : 0, k < 3 ? 2 : k == 3 ? 200 : 100);
@@ -2384,6 +2395,7 @@ bool SaveSettings() {
     ini << "telemetry=" << (g_telemetry >= 0 ? g_c[g_telemetry].sel : 0) << "\r\n";
     ini << "triggers=" << (g_triggers >= 0 ? g_c[g_triggers].sel : 0) << "\r\n";
     ini << "fsrver=" << (g_fsrver >= 0 ? g_c[g_fsrver].sel : 0) << "\r\n";
+    if (g_dlss_model >= 0) ini << "dlss_model=" << g_c[g_dlss_model].sel << "\r\n";
     ini << "neural=" << (g_neural >= 0 ? g_c[g_neural].sel : 0) << "\r\n";
     for (int k = 0; k < 5; ++k) {
       static const char* const nr_keys[5] = {"neural_model=", "neural_style=", "neural_stage=", "neural_strength=", "neural_scale="};
@@ -3791,6 +3803,11 @@ std::wstring StartGame(HANDLE* process = nullptr) {
     const int a = g_c[g_aa].sel;
     SetEnvironmentVariableW(L"BB_AA", a == 0 ? L"off" : a == 1 ? L"fsr3" : L"dlss");
   }
+  if (g_dlss_model >= 0 && !UserEnv(L"BB_DLSS_MODEL")) {
+    static const wchar_t* const kModels[5] = {nullptr, L"e", L"k", L"l", L"m"};
+    const int m = (std::clamp)(g_c[g_dlss_model].sel, 0, 4);
+    SetEnvironmentVariableW(L"BB_DLSS_MODEL", kModels[m]);
+  }
   if (g_fgen < 0 && !UserEnv(L"BB_FRAME_GEN")) SetEnvironmentVariableW(L"BB_FRAME_GEN", L"off");
   if (g_telemetry >= 0 && !UserEnv(L"BB_TELEMETRY") && g_c[g_telemetry].sel == 1) SetEnvironmentVariableW(L"BB_TELEMETRY", L"1");
   if (g_triggers >= 0 && g_c[g_triggers].sel == 1) {
@@ -4193,7 +4210,7 @@ void AppendBenchHistory() {
   std::wstring entry = std::wstring(when) + L"   " + g_bench_result.fps + L" FPS   " + g_bench_result.lows + L"\r\n";
   entry += L"  Scene:    " + g_bench_result.about + L"\r\n";
   std::wstring chosen;
-  for (int id : {g_preset, g_fps, g_outres, g_inres, g_aspect, g_aa, g_up, g_fsrver, g_sharp, g_aniso, g_hdr, g_mirror, g_reflex, g_neural}) {
+  for (int id : {g_preset, g_fps, g_outres, g_inres, g_aspect, g_aa, g_up, g_fsrver, g_dlss_model, g_sharp, g_aniso, g_hdr, g_mirror, g_reflex, g_neural}) {
     const std::wstring s = HistorySetting(id);
     if (!s.empty()) chosen += (chosen.empty() ? L"" : L"; ") + s;
   }

@@ -92,8 +92,9 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         // hundredths, or a plain 2.4
         v.picture_gamma = std::clamp(f < 10.0f ? int(std::lround(f * 100.0f)) : i, 180, 280);
     } else if (key == "dlss_model") {
-        // auto, or the preset's letter
-        v.dlss_model = value == "k" || value == "K" ? 11 : value == "l" || value == "L" ? 12
+        // auto, or the preset's letter (e/cnn=5 CNN, k=11, l=12, m=13 Transformer)
+        v.dlss_model = value == "e" || value == "E" || value == "cnn" ? 5
+                     : value == "k" || value == "K" ? 11 : value == "l" || value == "L" ? 12
                      : value == "m" || value == "M" ? 13 : 0;
     } else if (key == "frame_gen_multiplier") {
         v.frame_gen_multiplier = std::clamp(i, 2, 4);

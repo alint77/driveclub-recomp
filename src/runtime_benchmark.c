@@ -46,6 +46,7 @@
 #include "runtime.h"
 #include "guest_cpu.h"
 #include "../gpu/shim/bbport_ivy_isa.h"
+#include "../gpu/shim/bbport_nvtx_c.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -433,14 +434,22 @@ static void finish(double t) {
     qsort(intervals, n, sizeof(*intervals), cmp_desc);
     const double avg = elapsed > 0 ? 1000.0 * frames / elapsed : 0;
     const double p99 = n ? intervals[n / 100] : 0, worst = n ? intervals[0] : 0;
-    char line[600], rain[sizeof(cfg.rain)];
+    /* Frames slower than 25, 33.3 and 50 ms: how often the pacing hitches (the worst frame alone is one sample). */
+    size_t slow25 = 0, slow33 = 0, slow50 = 0;
+    for (size_t i = 0; i < n && intervals[i] > 25.0; ++i) {
+        ++slow25;
+        slow33 += intervals[i] > 1000.0 / 30.0;
+        slow50 += intervals[i] > 50.0;
+    }
+    char line[700], rain[sizeof(cfg.rain)];
     snprintf(rain, sizeof(rain), "%s", cfg.rain[0] ? cfg.rain : "dry");
     for (char *c = rain; *c; ++c) if (*c == ' ') *c = '_'; /* one word per value */
     snprintf(line, sizeof(line),
              "mode=%s track=%s car=%s tod=%d weather=%s rain=%s drive=%s seconds=%.1f frames=%zu avg_fps=%.2f "
-             "low1_fps=%.2f low01_fps=%.2f p99_ms=%.2f max_ms=%.2f load_s=%.1f",
+             "low1_fps=%.2f low01_fps=%.2f p99_ms=%.2f max_ms=%.2f slow25=%zu slow33=%zu slow50=%zu load_s=%.1f",
              cfg.mode, cfg.track, cfg.car, cfg.tod, cfg.weather, rain, cfg.drive, elapsed / 1000.0, frames, avg,
-             low_fps(intervals, n, 0.01), low_fps(intervals, n, 0.001), p99, worst, (t_race - t_config) / 1000.0);
+             low_fps(intervals, n, 0.01), low_fps(intervals, n, 0.001), p99, worst, slow25, slow33, slow50,
+             (t_race - t_config) / 1000.0);
     char ran[700];
     ran_with(ran, sizeof(ran));
     printf("Benchmark: result %s\n", line);
@@ -459,11 +468,21 @@ void runtime_benchmark_flip(void) {
     const int p = __atomic_load_n(&phase, __ATOMIC_ACQUIRE);
     if (p < WARMUP || p == DONE) return;
     const double t = now_ms();
+    /* Profiling builds (BB_NVTX): the profiler's capture window opens with the measurement and closes
+     * BB_NVTX_CAPTURE_S seconds (default 10) into it, before the exit at its end. */
+    static double t_capture_end = -1;
     if (p == WARMUP) {
-        if (t >= t_measure) { t_measure = t; t_last_flip = t; phase = MEASURING; }
+        if (t >= t_measure) {
+            t_measure = t; t_last_flip = t; phase = MEASURING;
+            const char *s = getenv("BB_NVTX_CAPTURE_S");
+            const double capture_s = s && s[0] ? atof(s) : 10.0;
+            t_capture_end = t + capture_s * 1000.0;
+            bbgpu_nvtx_capture(1);
+        }
         else t_last_flip = t;
         return;
     }
+    if (t_capture_end >= 0 && t >= t_capture_end) { t_capture_end = -1; bbgpu_nvtx_capture(0); }
     if (interval_count < interval_cap) intervals[interval_count++] = t - t_last_flip;
     ++frames;
     t_last_flip = t;

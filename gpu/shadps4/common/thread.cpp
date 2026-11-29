@@ -11,6 +11,7 @@
 #include "common/error.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "bbport_nvtx.h"
 #include "ntapi.h"
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -189,6 +190,7 @@ bool AccurateSleep(const std::chrono::nanoseconds duration, std::chrono::nanosec
 void SetCurrentThreadName(const char* name) {
     // bbport: guest thread names are kept by the C runtime.
     SetThreadDescription(GetCurrentThread(), UTF8ToUTF16W(name).data());
+    BbNvtx::NameThread(static_cast<std::uint32_t>(GetCurrentThreadId()), name);
 }
 
 void SetThreadName(void* thread, const char* name) {

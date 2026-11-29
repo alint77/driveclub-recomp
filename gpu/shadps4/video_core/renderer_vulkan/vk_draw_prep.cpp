@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include "bbport_nvtx.h"
 #include <cstdlib>
 #include <cstring>
 
@@ -367,9 +368,12 @@ void DrawPreparation::ScannerLoop(std::stop_token stop) {
         }
         submission->start_checksum = checksum;
         dirty.Clear();
-        ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
-            AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum, &dirty);
-        });
+        {
+            BB_NVTX_SCOPE(BbNvtx::PrepScan, submission->seq);
+            ForEachPacket(submission->commands, [&](const AmdGpu::PM4Header* header) {
+                AmdGpu::Liverpool::ApplyGraphicsRegisterPacket(*regs, header, checksum, &dirty);
+            });
+        }
         submission->delta.Capture(*regs, dirty);
         submission->end_checksum = checksum;
         {
@@ -432,6 +436,7 @@ void DrawPreparation::WorkerLoop(std::stop_token stop, u32 index) {
                 path.push_back(submissions[seq - front]);
             }
         }
+        BB_NVTX_SCOPE(BbNvtx::PrepDraws, target->num_draws); // to the end of this claim
         for (const auto& step : path) {
             step->delta.Apply(*regs);
         }

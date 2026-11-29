@@ -10,6 +10,7 @@
 #include <chrono>
 #include <thread>
 #include "bbport_cpu.h"
+#include "bbport_nvtx.h"
 
 #include "common/thread.h"
 #include "common/types.h"
@@ -70,6 +71,7 @@ public:
         }
         const u64 target = posted.load(std::memory_order_relaxed);
         if (done.load(std::memory_order_acquire) != target) {
+            BB_NVTX_SCOPE(BbNvtx::TexBindJoin);
             const u64 start = BbCpu::Cycles();
             while (done.load(std::memory_order_acquire) != target) {
                 BbCpu::Pause();
@@ -107,7 +109,10 @@ private:
             }
             seen = now;
             const u64 start = BbCpu::Cycles();
-            task(context);
+            {
+                BB_NVTX_SCOPE(BbNvtx::TexBindTask);
+                task(context);
+            }
             task_cycles.fetch_add(BbCpu::Cycles() - start, std::memory_order_relaxed);
             done.store(seen, std::memory_order_release);
         }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 #include <memory>
 #include <span>
@@ -52,6 +53,17 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
         cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
     });
 
+    // 1 elides identical pushes, 2 also elides individual unchanged writes, 3 audits in diagnostics.
+    static const int reuse_mode = [] {
+        const char* env = std::getenv("BB_PUSH_DESC_REUSE");
+        const int mode = env ? std::atoi(env) : 0;
+        return mode >= 1 && mode <= (BB_DIAGNOSTICS ? 3 : 2) ? mode : 0;
+    }();
+    const bool track = reuse_mode != 0 && !IsCompute();
+    if (track && (!uses_push_descriptors || set_writes.empty())) {
+        scheduler.InvalidateGraphicsPushDescriptors();
+    }
+
     // Bind descriptor set.
     if (set_writes.empty()) {
         return;
@@ -59,10 +71,58 @@ void Pipeline::BindResources(std::span<vk::WriteDescriptorSet> set_writes,
 
     if (uses_push_descriptors) {
         if (!scheduler.IsRecordingDeferred()) {
+            if (track) {
+                scheduler.InvalidateGraphicsPushDescriptors();
+            }
             scheduler.Record([&](vk::CommandBuffer cmdbuf) {
                 cmdbuf.pushDescriptorSetKHR(bind_point, layout, 0, set_writes);
             });
             return;
+        }
+        if (track) {
+            const auto comparison = scheduler.ObserveGraphicsPushDescriptors(layout, set_writes);
+#if BB_DIAGNOSTICS
+            if (reuse_mode == 3) {
+                static thread_local u64 pushes = 0, supported = 0, compared = 0, equal = 0;
+                static thread_local u64 partial = 0, writes = 0, unchanged = 0;
+                ++pushes;
+                supported += comparison.supported;
+                writes += set_writes.size();
+                if (comparison.comparable) {
+                    ++compared;
+                    equal += comparison.changed == 0;
+                    const u64 same = set_writes.size() - std::popcount(comparison.changed);
+                    partial += comparison.changed != 0 && same != 0;
+                    unchanged += same;
+                }
+                if ((pushes & ((1u << 17) - 1)) == 0) {
+                    std::printf("Graphics push audit: %llu pushes, %llu supported, %llu compared, "
+                                "%llu identical, %llu partial, %llu writes, %llu unchanged\n",
+                                static_cast<unsigned long long>(pushes),
+                                static_cast<unsigned long long>(supported),
+                                static_cast<unsigned long long>(compared),
+                                static_cast<unsigned long long>(equal),
+                                static_cast<unsigned long long>(partial),
+                                static_cast<unsigned long long>(writes),
+                                static_cast<unsigned long long>(unchanged));
+                }
+            }
+#endif
+            if (reuse_mode != 3 && comparison.comparable) {
+                if (comparison.changed == 0) {
+                    return;
+                }
+                const auto count = static_cast<size_t>(std::popcount(comparison.changed));
+                if (reuse_mode == 2 && count < set_writes.size()) {
+                    // These write structs are per-draw scratch. Their payloads live separately.
+                    size_t out = 0;
+                    for (u64 bits = comparison.changed; bits; bits &= bits - 1) {
+                        const auto in = static_cast<size_t>(std::countr_zero(bits));
+                        set_writes[out++] = set_writes[in];
+                    }
+                    set_writes = set_writes.first(count);
+                }
+            }
         }
         // Writes and the infos they point to are laid out in the recording chunk in contiguous
         // arrays (one allocation per kind instead of one per descriptor write).

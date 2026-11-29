@@ -246,6 +246,14 @@ static void set_host_name(const char *name) {
     char host[16]={0};
     memcpy(host,name,strnlen(name,sizeof(host)-1));
     pthread_setname_np(pthread_self(),host);
+#if defined(_WIN32) && defined(BB_NVTX) && BB_NVTX
+    /* Profiling builds: Windows profilers (Nsight Systems, WPA) show the thread description, which
+     * winpthreads does not set. The full guest name, not the 15-character Linux limit. */
+    wchar_t wide[64];
+    if (MultiByteToWideChar(CP_UTF8,0,name,-1,wide,(int)(sizeof(wide)/sizeof(wide[0])))>0) {
+        SetThreadDescription(GetCurrentThread(),wide);
+    }
+#endif
 }
 #ifdef _WIN32
 #define exit_setjmp(t) bb_setjmp((t)->exit_jump)

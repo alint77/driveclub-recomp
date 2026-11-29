@@ -4,6 +4,7 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <mutex>
 #include <tuple>
 #include <atomic>
@@ -26,6 +27,7 @@
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/sampler.h"
+#include "video_core/texture_cache/texture_page_epochs.h"
 #include "video_core/texture_cache/tile_manager.h"
 
 namespace AmdGpu {
@@ -58,6 +60,8 @@ class TextureCache {
     using PageTable = MultiLevelPageTable<Traits>;
 
 public:
+    using MemoPageEpochs = TexturePageEpochs<Traits::AddressSpaceBits, Traits::PageBits>;
+
     enum class BindingType : u32 {
         Texture,
         Storage,
@@ -102,6 +106,39 @@ public:
     [[nodiscard]] u64 MembershipGeneration() const noexcept {
         return membership_gen_enabled ? membership_generation.load(std::memory_order_acquire)
                                       : RegistryGeneration();
+    }
+
+    [[nodiscard]] const MemoPageEpochs* MemoPages() const noexcept {
+        return memo_pages.get();
+    }
+
+    /// bbport: whether an image registered or unregistered after membership generation `since` overlaps
+    /// [begin, end), or more changed than the log keeps (then true). Lets a memo keyed on MembershipGeneration
+    /// (the texture set memo) survive changes elsewhere: DriveClub registers and unregisters about one image
+    /// every four frames (pool reuse, expansions), and each change reset all ~240 memoized texture sets.
+    [[nodiscard]] bool MembershipChangedIn(u64 since, VAddr begin, VAddr end) const noexcept {
+        if (!membership_gen_enabled) {
+            return true;
+        }
+        const u64 now = membership_generation.load(std::memory_order_acquire);
+        if (now - since > MembershipLogSize - 16) {
+            return true;
+        }
+        for (u64 g = since + 1; g <= now; ++g) {
+            const auto& change = membership_log[g % MembershipLogSize];
+            if (change.generation.load(std::memory_order_acquire) != g) {
+                return true; // not written yet, or already overwritten
+            }
+            const VAddr lo = change.begin.load(std::memory_order_relaxed);
+            const VAddr hi = change.end.load(std::memory_order_relaxed);
+            if (change.generation.load(std::memory_order_acquire) != g) {
+                return true;
+            }
+            if (lo < end && begin < hi) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// bbport: FindImage's access tick for an image found by a memoized lookup. The LRU touch
@@ -332,6 +369,12 @@ private:
     /// Register image in the page table
     void RegisterImage(ImageId image);
 
+    void NoteMemoPageChange(const ImageInfo& info) {
+        if (memo_pages) {
+            memo_pages->Changed(MemoPageEpochs::Pages(info.guest_address, info.guest_size));
+        }
+    }
+
     /// Unregister image from the page table
     void UnregisterImage(ImageId image);
 
@@ -394,6 +437,7 @@ private:
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
     const bool membership_gen_enabled;
+    const std::unique_ptr<MemoPageEpochs> memo_pages;
     PageTable page_table;
     std::mutex mutex;
     // bbport: FindImage results for unchanged image registrations (guarded by `mutex`).
@@ -409,12 +453,28 @@ private:
         u32 layers = 0;
         u64 generation = ~0ULL;
         ImageId image_id{};
+        u64 image_uid = 0;
         int view_mip = -1;
         int view_slice = -1;
     };
     std::array<FindImageCacheEntry, 1024> find_image_cache{};
     std::atomic<u64> registry_generation{0};
     std::atomic<u64> membership_generation{0};
+    /// bbport: the guest ranges of the last membership changes, by generation (MembershipChangedIn).
+    struct MembershipChange {
+        std::atomic<u64> generation{0};
+        std::atomic<VAddr> begin{0}, end{0};
+    };
+    static constexpr u64 MembershipLogSize = 64;
+    std::array<MembershipChange, MembershipLogSize> membership_log{};
+    void NoteMembershipChange(const ImageInfo& info) {
+        const u64 generation = membership_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        auto& change = membership_log[generation % MembershipLogSize];
+        change.generation.store(0, std::memory_order_release); // invalid while rewritten
+        change.begin.store(info.guest_address, std::memory_order_relaxed);
+        change.end.store(info.guest_address + info.guest_size, std::memory_order_relaxed);
+        change.generation.store(generation, std::memory_order_release);
+    }
     std::atomic<u64> sampler_generation{1};
     std::mutex samplers_mutex;
     std::mutex download_images_mutex;

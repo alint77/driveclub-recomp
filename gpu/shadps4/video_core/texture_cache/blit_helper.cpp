@@ -127,6 +127,7 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
     };
     const vk::PipelineLayout layout = *single_texture_pl_layout;
     const vk::Pipeline pipeline = *it->second;
+    scheduler.InvalidateGraphicsPushDescriptors();
     scheduler.Record([layout, pipeline, image_info, viewport, scissor](vk::CommandBuffer cmdbuf) {
         const vk::WriteDescriptorSet texture_write = {
             .dstSet = VK_NULL_HANDLE,
@@ -227,6 +228,7 @@ void BlitHelper::ReinterpretMsDepthAsColor(u32 width, u32 height, vk::Format src
     };
     const vk::PipelineLayout layout = *single_texture_pl_layout;
     const vk::Pipeline pipeline = *it->second;
+    scheduler.InvalidateGraphicsPushDescriptors();
     scheduler.Record([layout, pipeline, image_info, viewport, scissor](vk::CommandBuffer cmdbuf) {
         const vk::WriteDescriptorSet texture_write = {
             .dstSet = VK_NULL_HANDLE,
@@ -326,6 +328,7 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
     };
     const vk::PipelineLayout layout = *single_texture_pl_layout;
     const vk::Pipeline pipeline = *it->second;
+    scheduler.InvalidateGraphicsPushDescriptors();
     scheduler.Record([layout, pipeline, image_info, viewport, scissor](vk::CommandBuffer cmdbuf) {
         const vk::WriteDescriptorSet texture_write = {
             .dstSet = VK_NULL_HANDLE,
@@ -394,6 +397,7 @@ void BlitHelper::CopyDepthToColor(u32 width, u32 height, vk::Format depth_format
     const vk::Rect2D scissor{{0, 0}, {width, height}};
     const vk::PipelineLayout layout = *single_texture_pl_layout;
     const vk::Pipeline pipeline = *it->second;
+    scheduler.InvalidateGraphicsPushDescriptors();
     scheduler.Record([layout, pipeline, image_info, viewport, scissor](vk::CommandBuffer cmdbuf) {
         const vk::WriteDescriptorSet texture_write = {
             .dstSet = VK_NULL_HANDLE,

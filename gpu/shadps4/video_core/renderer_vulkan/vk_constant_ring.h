@@ -7,9 +7,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <deque>
 #include <memory>
+#include <optional>
 
 #include "common/assert.h"
 #include "common/types.h"
@@ -44,7 +47,9 @@ public:
         if (at % Capacity + size > Capacity) {
             at += Capacity - at % Capacity; // wrap to the ring start
         }
-        const auto in_use = [&] { return at + size > Capacity && at + size - Capacity > retired; };
+        const auto in_use = [&] {
+            return (at + size > Capacity && at + size - Capacity > retired) || OverwritesPin(at + size);
+        };
         if (in_use()) {
             Retire();
             if (in_use()) {
@@ -52,7 +57,38 @@ public:
             }
         }
         position = at + size;
+        last_at = at;
         return at % Capacity;
+    }
+
+    /// Stage A: the absolute position of the last Allocate() (for Holds and Pin).
+    [[nodiscard]] u64 LastPosition() const noexcept {
+        return last_at;
+    }
+
+    /// Stage A: whether the bytes allocated at absolute position `at` are certainly still in the ring (a later
+    /// draw may bind them again: Pin).
+    [[nodiscard]] bool Holds(u64 at) const noexcept {
+        return position - at < Capacity / 2;
+    }
+
+    /// Stage A: the draw being built binds the bytes allocated at absolute position `at` again (a repeated
+    /// constant binding, Rasterizer::CollectRingBindings). They must outlive this draw, whose packet may be
+    /// stamped with an end no allocation reached: nothing may overwrite them until a packet whose allocations end
+    /// past the current position has retired. Such a packet is this draw's or a later one, and submissions
+    /// complete in order.
+    void Pin(u64 at) {
+        const u64 until = position + 1;
+        if (!pins.empty() && pins.back().until == until) {
+            at = std::min(at, pins.back().at); // same draw position: one pin from the lower start
+            pins.pop_back();
+        }
+        // A pin that ends no earlier and starts no later covers an older one: `at` stays strictly increasing
+        // along the queue and `until` non-decreasing, so the front is the lowest live pin.
+        while (!pins.empty() && pins.back().at >= at) {
+            pins.pop_back();
+        }
+        pins.push_back({at, until});
     }
 
     [[nodiscard]] u8* Data(u64 offset) noexcept {
@@ -105,6 +141,16 @@ private:
         last_published = end;
     }
 
+    /// Whether an allocation ending at absolute position `end` would overwrite pinned bytes (it overwrites the
+    /// ones before `end - Capacity`). Pins whose draws have retired are dropped first; the oldest live pin starts
+    /// lowest (Pin keeps both ends increasing).
+    bool OverwritesPin(u64 end) {
+        while (!pins.empty() && pins.front().until <= retired) {
+            pins.pop_front();
+        }
+        return !pins.empty() && end > Capacity && end - Capacity > pins.front().at;
+    }
+
     void Retire() {
         auto* semaphore = scheduler.GetWorkSemaphore();
         semaphore->Refresh();
@@ -126,6 +172,12 @@ private:
     VideoCore::Buffer buffer;
     u64 position = 0;     ///< stage A
     u64 retired = 0;      ///< stage A: the GPU is done with everything before this
+    u64 last_at = 0;      ///< stage A: absolute position of the last allocation
+    struct PinEntry {
+        u64 at;    ///< absolute position of the bound bytes
+        u64 until; ///< kept until `retired` reaches this
+    };
+    std::deque<PinEntry> pins; ///< stage A, see Pin
     u64 pending_end = 0, pending_tick = 0, last_published = 0; ///< stage B
     std::array<StampEntry, 1024> stamps{};
     alignas(64) std::atomic<u64> stamps_head{0}; ///< stage B writes

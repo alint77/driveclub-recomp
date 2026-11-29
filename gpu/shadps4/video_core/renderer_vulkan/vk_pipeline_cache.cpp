@@ -488,7 +488,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
                 }
             }
         }
-        sel.fetch_shader.reset();
+        sel.fetch_shader = nullptr;
     }
     // A pipeline the driver refused to build has a null handle: binding it crashes the driver, so skip the draw.
     if (!it->second->Handle()) {
@@ -524,6 +524,13 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
     return it->second.get();
 }
 
+static void DecodeColorFormat(Shader::PsColorBuffer& out, const AmdGpu::ColorBuffer& buffer) {
+    out.data_format = buffer.GetDataFmt();
+    out.num_format = buffer.GetNumberFmt();
+    out.num_conversion = buffer.GetNumberConversion();
+    out.swizzle = buffer.Swizzle();
+}
+
 bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = (*sel.regs);
@@ -552,39 +559,75 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
     const bool skip_cb_binding =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
 
-    // DriveClub's vehicle G-buffer has three color targets. Keep the depth, sample,
-    // clip and stage checks so motion output is not added to incompatible passes.
-    // Inspect the ordinary stage variant before selecting motion resources.
-    bool motion_possible = false;
+    // 0: separate motion target scan, 1: fused scan, 2 (default): also memoize format and write mask.
+    // Diagnostic builds support 3 to check each cached decode against the normal one.
+    static const int color_path = [] {
+        const char* env = std::getenv("BB_PIPELINE_COLOR");
+        return env ? std::atoi(env) : 2;
+    }();
+    const bool memo_color = color_path >= 2;
+#if BB_DIAGNOSTICS
+    static u64 color_lookups = 0, color_hits = 0, color_checks = 0;
+#endif
     u32 motion_bound_targets = 0;
-    {
-        u32& bound = motion_bound_targets;
+    if (color_path == 0) {
         for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
-            bound += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
+            motion_bound_targets += (regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb)) ? 1 : 0;
         }
-        motion_possible = Shader::MotionVectors::positions_address != 0 && bound >= 3 &&
-                          !regs.color_buffers[Shader::MotionVectors::Output] &&
-                          regs.depth_buffer.DepthValid() &&
-                          regs.depth_buffer.NumSamples() == 1 && !regs.IsClipDisabled() &&
-                          regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
     }
     sel.motion = false;
 
     // First pass to fill render target information needed by shader recompiler
     for (s32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
         const auto& col_buf = regs.color_buffers[cb];
-        if (!col_buf || !regs.color_target_mask.GetMask(cb)) {
+        const u32 target_mask = regs.color_target_mask.GetMask(cb);
+        if (!col_buf || !target_mask) {
             // No attachment bound or writing to it is disabled.
             continue;
         }
 
-        // Fill color target information
+        motion_bound_targets += color_path != 0;
         auto& color_buffer = key.color_buffers[cb];
-        color_buffer.data_format = col_buf.GetDataFmt();
-        color_buffer.num_format = col_buf.GetNumberFmt();
-        color_buffer.num_conversion = col_buf.GetNumberConversion();
+        if (memo_color) {
+            // The decode only reads format, number_type and comp_swap. A valid color buffer
+            // has a nonzero format, so zero can mark an empty entry.
+            const u32 format_key = col_buf.info.format | (col_buf.info.number_type << 5) |
+                                   (static_cast<u32>(col_buf.info.comp_swap) << 8) |
+                                   (target_mask << 10);
+            auto& memo = sel.color_formats[cb];
+            const bool hit = memo.key == format_key;
+            if (!hit) {
+                std::memset(&memo.format, 0, sizeof(memo.format));
+                DecodeColorFormat(memo.format, col_buf);
+                memo.write_mask = memo.format.swizzle.ApplyMask(target_mask);
+                memo.key = format_key;
+            }
+            std::memcpy(&color_buffer, &memo.format, sizeof(color_buffer));
+#if BB_DIAGNOSTICS
+            if (!sel.worker) {
+                ++color_lookups;
+                color_hits += hit;
+                if (hit && color_path == 3) {
+                    Shader::PsColorBuffer expected;
+                    std::memset(&expected, 0, sizeof(expected));
+                    DecodeColorFormat(expected, col_buf);
+                    ASSERT_MSG(std::memcmp(&expected, &color_buffer, sizeof(expected)) == 0 &&
+                                   expected.swizzle.ApplyMask(target_mask) == memo.write_mask,
+                               "Cached graphics color attachment decode differs");
+                    ++color_checks;
+                }
+                if ((color_lookups & ((1u << 18) - 1)) == 0) {
+                    std::printf("Pipeline color memo: %llu hits in %llu lookups, %llu verified\n",
+                                static_cast<unsigned long long>(color_hits),
+                                static_cast<unsigned long long>(color_lookups),
+                                static_cast<unsigned long long>(color_checks));
+                }
+            }
+#endif
+        } else {
+            DecodeColorFormat(color_buffer, col_buf);
+        }
         color_buffer.export_format = regs.color_export_format.GetFormat(cb);
-        color_buffer.swizzle = col_buf.Swizzle();
 
         const auto& bc = regs.blend_control[cb];
         color_buffer.blend_self_scale =
@@ -594,6 +637,25 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
             bc.color_src_factor == AmdGpu::BlendControl::BlendFactor::SrcColor &&
             bc.color_dst_factor == AmdGpu::BlendControl::BlendFactor::DstColor;
     }
+
+#if BB_DIAGNOSTICS
+    if (color_path == 3 && !sel.worker) {
+        u32 original_count = 0;
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
+            original_count += regs.color_buffers[cb] && regs.color_target_mask.GetMask(cb);
+        }
+        ASSERT_MSG(original_count == motion_bound_targets, "Fused graphics color target count differs");
+    }
+#endif
+
+    // DriveClub's vehicle G-buffer has three color targets. Inspect the ordinary stage
+    // variant before selecting motion resources.
+    bool motion_possible = Shader::MotionVectors::positions_address != 0 &&
+                           motion_bound_targets >= 3 &&
+                           !regs.color_buffers[Shader::MotionVectors::Output] &&
+                           regs.depth_buffer.DepthValid() && regs.depth_buffer.NumSamples() == 1 &&
+                           !regs.IsClipDisabled() &&
+                           regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
 
     // Compile and bind shader stages
     if (!RefreshGraphicsStages(sel)) {
@@ -675,8 +737,9 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
         }
 
         // Apply swizzle to target mask
-        key.write_masks[cb] =
-            vk::ColorComponentFlags{key.color_buffers[cb].swizzle.ApplyMask(target_mask)};
+        key.write_masks[cb] = vk::ColorComponentFlags{
+            memo_color ? sel.color_formats[cb].write_mask
+                       : key.color_buffers[cb].swizzle.ApplyMask(target_mask)};
 
         // Fill color samples
         const u8 prev_color_samples = std::exchange(color_samples, col_buf.NumSamples());
@@ -715,7 +778,7 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
 bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
-    sel.fetch_shader = std::nullopt;
+    sel.fetch_shader = nullptr;
 
     Shader::Backend::Bindings binding{};
     const auto bind_stage = [&](HwStage stage_in, SwStage stage_out) -> bool {
@@ -735,12 +798,12 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         }
 
         const auto params = AmdGpu::GetParams(*pgm);
-        std::optional<Shader::Gcn::FetchShaderData> fetch_shader_;
-        std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader_,
+        const Shader::Gcn::FetchShaderData* fetch_shader = nullptr;
+        std::tie(sel.infos[stage_out_idx], sel.modules[stage_out_idx], fetch_shader,
                  key.stage_hashes[stage_out_idx]) =
             GetProgram(sel, stage_in, stage_out, params, binding);
-        if (fetch_shader_) {
-            sel.fetch_shader = std::move(fetch_shader_); // bbport: no vector copy per draw
+        if (fetch_shader) {
+            sel.fetch_shader = fetch_shader;
         }
         return true;
     };
@@ -922,8 +985,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         info.AddBindings(binding);
         worker.stages.push_back(
             {program, params.hash, hw_stage, info.pgm_base, &info.flattened_ud_buf});
-        return std::make_tuple(&info, it->module, it->spec.fetch_shader_data,
-                               it->cache_hash);
+        return {&info, it->module, it->fetch_shader.get(), it->cache_hash};
     }
 
     auto it_pgm = program_cache.find(params.hash); // this thread is the only writer
@@ -942,8 +1004,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
             std::unique_lock lk{programs_mutex};
             program_cache.emplace(params.hash, std::move(new_program));
         }
-        return std::make_tuple(&program->info, module, program->modules[0].spec.fetch_shader_data,
-                               perm_hash);
+        return {&program->info, module, program->modules[0].fetch_shader.get(), perm_hash};
     }
 
     auto& program = it_pgm.value();
@@ -957,33 +1018,59 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
 
-    // bbport: BB_SPEC_MEMO (default 1): a program whose specialization inputs equal its previous lookup's reuses that
-    // permutation without building and comparing a StageSpecialization (~13% of the GPU command thread).
-    // 0 = off; 2 = check: also build the specialization on every hit and count hits whose permutation differs.
+    // BB_SPEC_MEMO: 0 disables the memo, 1 builds keys, 2 also checks the selected specialization.
+    // Mode 3 (default) compares inputs directly. Diagnostics mode 4 verifies the comparison and variant.
     static const int spec_memo = [] {
         const char* env = std::getenv("BB_SPEC_MEMO");
-        return env ? std::atoi(env) : 1;
+        return env ? std::atoi(env) : 3;
     }();
     static u64 memo_lookups = 0, memo_hits = 0, memo_mismatches = 0;
-    thread_local Shader::StageSpecializationKey key;
-    const bool keyed = spec_memo != 0 && Shader::StageSpecializationKey::Supported(info);
-    if (keyed) {
-        key.Build(info, runtime_info, binding);
+#if BB_DIAGNOSTICS
+    static u64 direct_checks = 0;
+#endif
+    const Shader::StageSpecializationKey* new_key = nullptr;
+    if (spec_memo != 0 && Shader::StageSpecializationKey::Supported(info)) {
+        const bool can_reuse = program->memo_valid && program->last_used < program->modules.size();
+        const bool direct = spec_memo >= 3;
+        const bool verify_direct = BB_DIAGNOSTICS && spec_memo == 4;
+        bool hit = direct && can_reuse && program->memo_key.Matches(info, runtime_info, binding);
+        if (!hit || verify_direct) {
+            thread_local Shader::StageSpecializationKey key;
+            key.Build(info, runtime_info, binding);
+            new_key = &key;
+            if (!direct || verify_direct) {
+                const bool built_hit = can_reuse && program->memo_key == key;
+                ASSERT_MSG(!verify_direct || hit == built_hit,
+                           "Direct shader specialization key comparison differs");
+#if BB_DIAGNOSTICS
+                direct_checks += verify_direct && can_reuse;
+#endif
+                hit = built_hit;
+            }
+        }
         if ((++memo_lookups & ((1u << 20) - 1)) == 0) {
             std::printf("Spec memo: %.1f%% of lookups reused the previous permutation (%llu checked hits differed)\n",
                         100.0 * memo_hits / memo_lookups, static_cast<unsigned long long>(memo_mismatches));
+#if BB_DIAGNOSTICS
+            if (verify_direct) {
+                std::printf("Spec direct verification: %llu key decisions and %llu selected variants checked\n",
+                            static_cast<unsigned long long>(direct_checks),
+                            static_cast<unsigned long long>(memo_hits));
+            }
+#endif
         }
-        if (program->memo_valid && program->last_used < program->modules.size() && program->memo_key == key) {
+        if (hit) {
             const size_t idx = program->last_used;
-            if (spec_memo == 2 && !(program->modules[idx].spec ==
-                                    Shader::StageSpecialization(info, runtime_info, profile, binding))) {
-                ++memo_mismatches;
+            if (spec_memo == 2 || verify_direct) {
+                const bool same_spec = program->modules[idx].spec ==
+                                       Shader::StageSpecialization(info, runtime_info, profile, binding);
+                memo_mismatches += !same_spec;
+                ASSERT_MSG(!verify_direct || same_spec, "Direct shader specialization variant differs");
             }
             ++memo_hits;
             info.AddBindings(binding);
-            return std::make_tuple(&program->info, program->modules[idx].module,
-                                   program->modules[idx].spec.fetch_shader_data,
-                                   program->modules[idx].cache_hash);
+            const auto& variant = program->modules[idx];
+            return {&info, variant.module, variant.fetch_shader.get(), variant.cache_hash};
         }
     }
     auto spec = Shader::StageSpecialization(info, runtime_info, profile, binding);
@@ -1016,13 +1103,12 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_idx = std::distance(program->modules.begin(), it);
         perm_hash = it->cache_hash;
     }
-    if (keyed) {
-        program->memo_key = key;
+    if (new_key) {
+        program->memo_key = *new_key;
         program->memo_valid = true;
         program->last_used = perm_idx;
     }
-    return std::make_tuple(&program->info, module,
-                           program->modules[perm_idx].spec.fetch_shader_data, perm_hash);
+    return {&info, module, program->modules[perm_idx].fetch_shader.get(), perm_hash};
 }
 
 std::optional<vk::ShaderModule> PipelineCache::ReplaceShader(vk::ShaderModule module,

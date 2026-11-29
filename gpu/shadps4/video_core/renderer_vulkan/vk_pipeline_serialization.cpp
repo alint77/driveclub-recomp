@@ -321,8 +321,8 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             sel.runtime_infos[stage] = it->spec.runtime_info;
             sel.infos[stage] = &it_pgm.value()->info;
             sel.modules[stage] = it->module;
-            if (fetch_shader) {
-                sel.fetch_shader = std::move(fetch_shader);
+            if (it->fetch_shader) {
+                sel.fetch_shader = it->fetch_shader.get();
             }
             return true;
         }
@@ -334,8 +334,8 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     sel.infos[stage] = &it_pgm.value()->info;
     sel.modules[stage] = module;
-    if (fetch_shader) {
-        sel.fetch_shader = std::move(fetch_shader);
+    if (const auto& cached_fetch = it_pgm.value()->modules.back().fetch_shader) {
+        sel.fetch_shader = cached_fetch.get();
     }
 
     return true;

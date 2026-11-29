@@ -134,9 +134,27 @@ public:
     }
     bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
     /// GPU thread, before a write the guest can observe (see Scheduler::WaitHostCopies).
-    void WaitHostCopies() {
+    /// bbport: GPU command thread: guest memory read by later draws may differ from what earlier ones read (an
+    /// ordered packet, a wait on memory, a constant engine dump, a new submission). Ends the reuse of constant
+    /// copies across it (BB_RING_DEDUP).
+    /// `source` (BB_RING_DEDUP=2 report): 0 memory write in the stream, 1 wait on memory, 2 constant engine dump,
+    /// 3 new submission, 4 command from another thread.
+    void RingSyncPoint(u32 source = 0) {
+        ++ring_epoch;
+        ++ring_sync_sources[source & 7];
+    }
+
+    /// bbport: a constant engine dump rewrote [address, address + size) on this thread (about twice a draw in
+    /// DriveClub, mostly resource tables): only constant copies that overlap it stop being reused (BB_RING_DEDUP).
+    void RingDumpWrite(VAddr address, u64 size) {
+        ring_dumps[ring_dump_count++ % ring_dumps.size()] = {address, address + size};
+        ++ring_sync_sources[2];
+    }
+
+    /// `site`: the caller, for profiling (Scheduler::WaitHostCopies).
+    void WaitHostCopies(u32 site = 0) {
         DrainDrawPipe();
-        scheduler.WaitHostCopies();
+        scheduler.WaitHostCopies(site);
     }
 
     /// bbport: GPU command thread: waits until the draw recording thread has recorded every
@@ -363,20 +381,37 @@ private:
         const void* backing = nullptr;
         VideoCore::SubresourceRange range;
         bool proxy = false; ///< sampled from the scene proxy (view: SampleProxy on each use)
+        /// bbport: the guest memory the binding resolved from and to (the T# and the image found), for
+        /// TextureCache::MembershipChangedIn: a set survives image changes elsewhere.
+        VAddr guest_begin = 0, guest_end = 0;
     };
     struct TextureSet {
         u64 key = 0;
         const Shader::Info* stage = nullptr;
-        u64 generation = ~0ull;
+        u64 generation = ~0ull; ///< Page epoch for scoped sets, membership generation otherwise
         u64 scene_generation = 0; ///< SceneTargets::Generation of the proxy views
         u32 count = 0;
+        bool scoped = false;
         static constexpr u32 MaxImages = 16; ///< larger sets are not memoized
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
     };
     std::array<TextureSet, 32768> texture_sets{};
+    struct TextureSetScope {
+        u64 stamp;
+        std::array<VideoCore::TextureCache::MemoPageEpochs::Range, TextureSet::MaxImages> ranges{};
+        std::array<u64, TextureSet::MaxImages> uids{};
+    };
+    std::array<std::unique_ptr<TextureSetScope>, std::tuple_size_v<decltype(texture_sets)>>
+        texture_set_scopes{};
+#if BB_DIAGNOSTICS
+    u64 texture_scope_checks = 0, texture_scope_hits = 0;
+#endif
     u64 texture_set_hits = 0, texture_set_misses = 0;
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
+    /// Sets kept across a membership change that did not overlap them (BB_TEXSET_REVALIDATE, default on), and with
+    /// BB_TEXSET_VERIFY=1 (profiling builds) such reuses whose images a fresh lookup resolved differently.
+    u64 texture_set_revalidated = 0, texture_set_verify_checks = 0, texture_set_verify_mismatches = 0;
     /// Returns true when the stage's images were bound from the memo.
     bool BindTexturesFromSet(const Shader::Info& stage, const PreparedStage* prepared,
                              u32 first_image_idx, bool& barrier, TextureSet*& slot);
@@ -666,6 +701,46 @@ private:
         return nullptr;
     }
     std::unique_ptr<ConstantRing> constant_ring;
+    /// bbport: stage A's repeated constant bindings (CollectRingBindings, BB_RING_DEDUP): a draw that binds the same
+    /// guest bytes (address and size) as an earlier one, with no ordering point between them (RingSyncPoint), binds
+    /// that copy in the ring again instead of copying the bytes again.
+    struct RingMemo {
+        VAddr address;
+        u64 epoch;  ///< ring_epoch when copied
+        u64 dumps;  ///< ring_dump_count when copied (RingDumpedSince)
+        u64 at;     ///< absolute ring position (ConstantRing::Holds, Pin)
+        u64 hash;   ///< BB_RING_DEDUP=2: of the bytes copied, checked on reuse
+        u32 size;
+        u32 offset; ///< ring offset (the ring is 32 MiB)
+        bool host_copy;
+    };
+    /// Two-way sets: an epoch between memory writes spans hundreds of distinct constant buffers.
+    static constexpr u32 RingMemoSets = 2048;
+    std::array<RingMemo, RingMemoSets * 2> ring_memo{};
+    u64 ring_epoch = 1; ///< stage A: advanced at every point after which guest memory may differ
+    u32 ring_dedup = 1; ///< BB_RING_DEDUP: 0 off, 1 on (default), 2 on with verification
+    u64 ring_dedup_hits = 0, ring_dedup_copies = 0, ring_dedup_mismatches = 0; ///< BB_RING_DEDUP=2 report
+    std::array<u64, 8> ring_sync_sources{}; ///< RingSyncPoint calls by source (BB_RING_DEDUP=2 report)
+    /// The last constant engine dumps (RingDumpWrite): a copy with more of them since it was made is not reused.
+    struct RingDump {
+        VAddr begin, end;
+    };
+    std::array<RingDump, 64> ring_dumps{};
+    u64 ring_dump_count = 0;
+    /// Whether a constant engine dump since `since` (ring_dump_count then) overlapped [address, address + size),
+    /// or too many to tell.
+    [[nodiscard]] bool RingDumpedSince(u64 since, VAddr address, u64 size) const noexcept {
+        if (ring_dump_count - since > ring_dumps.size()) {
+            return true;
+        }
+        for (u64 i = since; i < ring_dump_count; ++i) {
+            const auto& dump = ring_dumps[i % ring_dumps.size()];
+            if (dump.begin < address + size && address < dump.end) {
+                return true;
+            }
+        }
+        return false;
+    }
     /// Submissions (prepared draws) kept alive until stage B reaches the position.
     std::deque<std::pair<u64, std::shared_ptr<const void>>> pipe_keepalive;
     std::unique_ptr<DrawPipe> draw_pipe;

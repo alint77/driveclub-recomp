@@ -8,6 +8,8 @@
 #include "video_core/renderer_vulkan/vk_anti_lag.h"
 #include "bbport_settings.h"
 #include "bbport_copy.h"
+#include "bbport_nvtx.h"
+#include "bbport_nvtx_c.h"
 #ifndef _WIN32
 #include <sys/resource.h>
 #endif
@@ -261,7 +263,16 @@ static void StartProfileWriter() {
 }
 #endif
 
+extern "C" void bbgpu_nvtx_capture(int begin) {
+    if (begin) {
+        BbNvtx::CaptureBegin();
+    } else {
+        BbNvtx::CaptureEnd();
+    }
+}
+
 extern "C" int bbgpu_init(const BbGpuConfig* config) {
+    BbNvtx::Init(); // before the GPU threads start; a no-op unless built with BB_NVTX and profiled
     // An uncaught C++ exception (a Vulkan error such as a lost device, a failed allocation) says what it was.
     std::set_terminate([] {
         std::fputs("Fatal: unhandled C++ exception: ", stdout);

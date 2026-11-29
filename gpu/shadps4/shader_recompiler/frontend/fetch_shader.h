@@ -75,6 +75,8 @@ struct FetchShaderData {
 
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base);
 
+/// A view of this thread's parsed fetch shader, valid until its next fetch shader lookup.
+const FetchShaderData* LookupFetchShader(const Shader::Info& info);
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info);
 
 } // namespace Shader::Gcn

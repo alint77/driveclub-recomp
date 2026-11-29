@@ -13,6 +13,7 @@
 #include <xxhash.h>
 
 #include "bbport_toggles.h"
+#include "bbport_texture_audit.h"
 #include "bbport_frametrace.h"
 #include "common/assert.h"
 #include "common/debug.h"
@@ -37,6 +38,82 @@ namespace {
 std::mutex metadata_mutex;
 }
 
+#if BB_NVTX
+#ifdef _WIN32
+extern "C" char __ImageBase; // the executable's load address (PE linkers define it; no windows.h here)
+#endif
+// Profiling builds: BB_TEX_CHURN=1 prints, each second, the images registered and unregistered (each one changes
+// the generation that resets the texture binding memos), the image kinds most registered, and the code that
+// registers and unregisters them (return address offsets in the executable, two frames: symbolize against the PDB
+// at 0x140000000 + offset).
+namespace {
+struct ChurnStats {
+    std::mutex mutex;
+    std::unordered_map<u64, u64> kinds, reg_sites, unreg_sites;
+    u64 regs = 0, unregs = 0;
+    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+};
+bool ChurnOn() {
+    static const bool on = std::getenv("BB_TEX_CHURN") != nullptr;
+    return on;
+}
+u64 ChurnRva(const void* address) {
+#ifdef _WIN32
+    return reinterpret_cast<u64>(address) - reinterpret_cast<u64>(&__ImageBase);
+#else
+    return reinterpret_cast<u64>(address);
+#endif
+}
+void ChurnNote(bool registered, const ImageInfo& info, const void* site0, const void* site1) {
+    static ChurnStats stats;
+    std::scoped_lock lock{stats.mutex};
+    const u64 site = ChurnRva(site0) << 32 | (ChurnRva(site1) & 0xFFFFFFFFull);
+    if (registered) {
+        ++stats.regs;
+        ++stats.reg_sites[site];
+        ++stats.kinds[u64(info.size.width) << 48 | u64(info.size.height) << 32 |
+                      u64(static_cast<u32>(info.pixel_format)) << 8 | (info.props.is_depth ? 1 : 0)];
+    } else {
+        ++stats.unregs;
+        ++stats.unreg_sites[site];
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const double secs = std::chrono::duration<double>(now - stats.window).count();
+    if (secs < 1.0) {
+        return;
+    }
+    const auto top = [](const std::unordered_map<u64, u64>& map, size_t n) {
+        std::vector<std::pair<u64, u64>> v(map.begin(), map.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        v.resize(std::min(v.size(), n));
+        return v;
+    };
+    std::printf("Texture churn/s: %.0f registered, %.0f unregistered | kinds:", stats.regs / secs,
+                stats.unregs / secs);
+    for (const auto& [k, n] : top(stats.kinds, 6)) {
+        std::printf(" %.0f x %llux%llu fmt %llu%s", n / secs, (unsigned long long)(k >> 48),
+                    (unsigned long long)(k >> 32 & 0xFFFF), (unsigned long long)(k >> 8 & 0xFFFFFF),
+                    k & 1 ? " depth" : "");
+    }
+    std::printf(" | register sites:");
+    for (const auto& [s, n] : top(stats.reg_sites, 4)) {
+        std::printf(" %.0f@%llx<%llx", n / secs, (unsigned long long)(s >> 32), (unsigned long long)(s & 0xFFFFFFFF));
+    }
+    std::printf(" | unregister sites:");
+    for (const auto& [s, n] : top(stats.unreg_sites, 4)) {
+        std::printf(" %.0f@%llx<%llx", n / secs, (unsigned long long)(s >> 32), (unsigned long long)(s & 0xFFFFFFFF));
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+    stats.kinds.clear();
+    stats.reg_sites.clear();
+    stats.unreg_sites.clear();
+    stats.regs = stats.unregs = 0;
+    stats.window = now;
+}
+} // namespace
+#endif
+
 static constexpr u64 PageShift = 12;
 static constexpr u64 NumFramesBeforeRemoval = 32;
 
@@ -50,6 +127,9 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
       membership_gen_enabled{[] {
           const char* env = std::getenv("BB_MEMO_MEMBERSHIP");
           return !(env && env[0] == '0');
+      }()}, memo_pages{[] {
+          const char* env = std::getenv("BB_TEXTURE_MEMO_SCOPE");
+          return env && env[0] == '1' ? std::make_unique<MemoPageEpochs>() : nullptr;
       }()} {
 
     u32 max_samplers = instance.GetMaxSamplerAllocationCount();
@@ -448,6 +528,10 @@ void TextureCache::SwapDepthForm(ImageId image_id, const ImageInfo& new_info) {
 
     // Everything that belongs to the Vulkan image changes hands; the registration, page tracking,
     // usage, LRU entry and the CPU/GPU state of the memory stay with the registered image.
+#if BB_DIAGNOSTICS
+    BbTextureAudit::Changed(image.info.guest_address, image.info.guest_size);
+    BbTextureAudit::Changed(twin.info.guest_address, twin.info.guest_size);
+#endif
     std::swap(image.info, twin.info);
     std::swap(image.aspect_mask, twin.aspect_mask);
     std::swap(image.supported_samples, twin.supported_samples);
@@ -466,6 +550,8 @@ void TextureCache::SwapDepthForm(ImageId image_id, const ImageInfo& new_info) {
     depth_twins[image_id.index] = twin_id;
     // Lookups memoized on the registry (bindings, targets, views) must not reuse the old form.
     ++registry_generation;
+    // The swap is only allowed for equal guest ranges.
+    NoteMemoPageChange(image.info);
 }
 
 void TextureCache::FreeDepthTwin(ImageId image_id) {
@@ -759,22 +845,23 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     // An exact match stays valid while that image is registered with the same description;
     // resolved overlaps (views into other images) only until any image registration changes.
     const auto still_exact = [&] {
-        if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id) {
+        if (cached.view_mip >= 0 || cached.view_slice >= 0 || !cached.image_id ||
+            !slot_images.is_allocated(cached.image_id)) {
             return false;
         }
         const Image& image = slot_images[cached.image_id];
-        return True(image.flags & ImageFlagBits::Registered) &&
+        return image.image_uid == cached.image_uid && True(image.flags & ImageFlagBits::Registered) &&
                image.info.guest_address == info.guest_address &&
                image.info.guest_size == info.guest_size && image.info.size == info.size &&
                image.info.pixel_format == info.pixel_format;
     };
-    if ((cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact()) &&
-        cached.address == info.guest_address &&
+    if (cached.address == info.guest_address &&
         cached.size == info.guest_size && cached.extent == info.size &&
         cached.format == info.pixel_format && cached.type == info.type &&
         cached.exact_fmt == exact_fmt && cached.binding == desc.type &&
         cached.levels == info.resources.levels && cached.layers == info.resources.layers &&
-        !BbToggle::Disabled(BbToggle::FindImageCache)) {
+        !BbToggle::Disabled(BbToggle::FindImageCache) &&
+        (cached.generation == registry_generation.load(std::memory_order_relaxed) || still_exact())) {
         Image& image = slot_images[cached.image_id];
         image.tick_accessed_last = scheduler.CurrentTick();
         TouchImage(image);
@@ -882,6 +969,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         .layers = info.resources.layers,
         .generation = registry_generation.load(std::memory_order_relaxed),
         .image_id = image_id,
+        .image_uid = image.image_uid,
         .view_mip = view_mip,
         .view_slice = view_slice,
     };
@@ -1017,10 +1105,18 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
         }
         Image& stencil_image = slot_images[stencil_id];
         TouchImage(stencil_image);
-        stencil_image.AssociateDepth(image_id, image.image_uid);
+        const u64 depth_uid = slot_images[image_id].image_uid;
+        if (stencil_image.depth_id != image_id || stencil_image.depth_uid != depth_uid) {
+            stencil_image.AssociateDepth(image_id, depth_uid);
+            NoteMemoPageChange(stencil_image.info);
+#if BB_DIAGNOSTICS
+            BbTextureAudit::Changed(stencil_image.info.guest_address, stencil_image.info.guest_size);
+#endif
+        }
     }
 
-    return image.FindView(desc.view_info, false);
+    // Creating a stencil image can move the slot storage.
+    return slot_images[image_id].FindView(desc.view_info, false);
 }
 
 void TextureCache::RefreshImage(Image& image) {
@@ -1189,8 +1285,16 @@ void TextureCache::RegisterImage(ImageId image_id) {
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
+#if BB_DIAGNOSTICS
+    BbTextureAudit::Changed(image.info.guest_address, image.info.guest_size);
+#endif
+#if BB_NVTX
+    if (ChurnOn()) {
+        ChurnNote(true, image.info, __builtin_return_address(0), __builtin_return_address(1));
+    }
+#endif
     ++registry_generation;
-    ++membership_generation;
+    NoteMembershipChange(image.info);
     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
     {
         // For the pressure report: what is being created, to tell a pile-up from images made again and again.
@@ -1204,6 +1308,7 @@ void TextureCache::RegisterImage(ImageId image_id) {
     image.lru_touched_tick = gc_tick;
     ForEachPage(image.info.guest_address, image.info.guest_size,
                 [this, image_id](u64 page) { page_table[page].push_back(image_id); });
+    NoteMemoPageChange(image.info);
 }
 
 void TextureCache::UnregisterImage(ImageId image_id) {
@@ -1211,8 +1316,16 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
     image.flags &= ~ImageFlagBits::Registered;
+#if BB_DIAGNOSTICS
+    BbTextureAudit::Changed(image.info.guest_address, image.info.guest_size);
+#endif
+#if BB_NVTX
+    if (ChurnOn()) {
+        ChurnNote(false, image.info, __builtin_return_address(0), __builtin_return_address(1));
+    }
+#endif
     ++registry_generation;
-    ++membership_generation;
+    NoteMembershipChange(image.info);
     lru_cache.Free(image.lru_id);
     total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);
     ForEachPage(image.info.guest_address, image.info.guest_size, [this, image_id](u64 page) {
@@ -1229,6 +1342,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
         }
         image_ids.erase(vector_it);
     });
+    NoteMemoPageChange(image.info);
 }
 
 void TextureCache::TrackImage(ImageId image_id) {

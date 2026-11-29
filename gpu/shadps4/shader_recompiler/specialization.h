@@ -296,46 +296,87 @@ struct StageSpecializationKey {
         const auto put = [this](const auto& value) {
             const auto* raw = reinterpret_cast<const u8*>(&value);
             bytes.insert(bytes.end(), raw, raw + sizeof(value));
+            return true;
         };
+        VisitInputs(info, put);
+    }
+
+    bool Matches(const Info& info, const RuntimeInfo& current_runtime,
+                 Backend::Bindings current_start) const {
+        if (!(start == current_start) || !(runtime_info == current_runtime)) {
+            return false;
+        }
+        const u8* saved = bytes.data();
+        size_t remaining = bytes.size();
+        const auto compare = [&](const auto& value) {
+            constexpr size_t size = sizeof(value);
+            if (remaining < size || std::memcmp(saved, &value, size) != 0) {
+                return false;
+            }
+            saved += size;
+            remaining -= size;
+            return true;
+        };
+        return VisitInputs(info, compare) && remaining == 0;
+    }
+
+private:
+    // Building and comparing a key must read and normalize exactly the same inputs.
+    template <typename Visit>
+    static bool VisitInputs(const Info& info, const Visit& put) {
         const auto buffer = [&](AmdGpu::Buffer sharp) {
             sharp.base_address = 0;
             sharp.num_records = sharp.num_records != 0; // operator bool
-            put(sharp);
+            return put(sharp);
         };
         const auto image = [&](AmdGpu::Image sharp) {
             const u8 valid = static_cast<bool>(sharp);
             sharp.base_address = 0;
-            put(sharp);
-            put(valid);
+            return put(sharp) && put(valid);
         };
-        const auto fetch = Gcn::ParseFetchShader(info);
-        put(u8(fetch.has_value()));
+        const auto* fetch = Gcn::LookupFetchShader(info);
+        if (!put(u8(fetch != nullptr))) {
+            return false;
+        }
         if (fetch) {
-            put(fetch->size);
-            put(fetch->vertex_offset_sgpr);
-            put(fetch->instance_offset_sgpr);
-            put(u32(fetch->attributes.size()));
+            if (!put(fetch->size) || !put(fetch->vertex_offset_sgpr) ||
+                !put(fetch->instance_offset_sgpr) || !put(u32(fetch->attributes.size()))) {
+                return false;
+            }
             for (const auto& attrib : fetch->attributes) {
-                put(attrib);
+                if (!put(attrib)) {
+                    return false;
+                }
             }
             if (info.sw_stage == SwStage::Vertex) {
                 for (const auto& attrib : fetch->attributes) {
-                    buffer(attrib.GetSharp(info));
+                    if (!buffer(attrib.GetSharp(info))) {
+                        return false;
+                    }
                 }
             }
         }
         for (const auto& desc : info.buffers) {
-            buffer(desc.GetSharp(info));
+            if (!buffer(desc.GetSharp(info))) {
+                return false;
+            }
         }
         for (const auto& desc : info.images) {
-            image(desc.GetSharp(info));
+            if (!image(desc.GetSharp(info))) {
+                return false;
+            }
         }
         for (const auto& desc : info.fmasks) {
-            image(desc.GetSharp(info));
+            if (!image(desc.GetSharp(info))) {
+                return false;
+            }
         }
         for (const auto& desc : info.samplers) {
-            put(desc.GetSharp(info));
+            if (!put(desc.GetSharp(info))) {
+                return false;
+            }
         }
+        return true;
     }
 };
 

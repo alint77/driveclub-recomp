@@ -40,6 +40,9 @@ void FlushBatch();
 /// has finished.
 void WaitAsync();
 
+/// True while tasks passed to Async() (or callbacks of AfterCopies) are still pending: WaitAsync() would block.
+bool Busy();
+
 /// Starts the calling thread's batch and runs `callback` once every task passed to Async() so
 /// far has finished (at once when none is pending), on whichever thread finishes last.
 /// Callbacks run in the order they were registered.

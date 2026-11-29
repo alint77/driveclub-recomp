@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "bbport_toggles.h"
+#include "bbport_nvtx.h"
 #include "common/thread.h"
 
 namespace BbCopy {
@@ -130,6 +131,10 @@ public:
             }
         }
         callback();
+    }
+
+    bool Busy() const {
+        return pending_approx.load(std::memory_order_acquire) != 0;
     }
 
     void WaitAll() {
@@ -291,14 +296,20 @@ private:
                 Task task = std::move(async_tasks.front());
                 async_tasks.pop_front();
                 lk.unlock();
-                RunAsync(task);
+                {
+                    BB_NVTX_SCOPE(BbNvtx::CopyAsync);
+                    RunAsync(task);
+                }
                 lk.lock();
                 continue;
             }
             seen = generation;
             const auto job = current;
             lk.unlock();
-            Work(*job);
+            {
+                BB_NVTX_SCOPE(BbNvtx::CopyJob, job->count); // payload: items in the job
+                Work(*job);
+            }
             lk.lock();
         }
     }
@@ -397,6 +408,10 @@ void WaitAsync() {
         batch.bytes = 0;
     }
     GetPool().WaitAll();
+}
+
+bool Busy() {
+    return GetPool().Busy();
 }
 
 void ParallelFor(std::size_t count, const std::function<void(std::size_t)>& task) {

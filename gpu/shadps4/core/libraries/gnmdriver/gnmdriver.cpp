@@ -3,6 +3,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bbport_frametrace.h"
+#include "bbport_nvtx.h"
+#if BB_DIAGNOSTICS
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+
+extern "C" std::uintptr_t runtime_image_base;
+extern "C" std::uint64_t runtime_image_size;
+#endif
 #include "gnm_error.h"
 #include "gnmdriver.h"
 
@@ -90,6 +101,8 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
+    // Profiling: only a wait that blocks (the previous submission still locked).
+    const BbNvtx::Scope nvtx_wait{submission_lock != 0 ? BbNvtx::GuestWaitGpuIdle : BbNvtx::Count};
     if (BbTrace::enabled && submission_lock != 0) {
         const s64 start = BbTrace::NowNs();
         cv_lock.wait(lock, [] { return submission_lock == 0; });
@@ -2181,8 +2194,75 @@ static inline s32 PatchFlipRequest(u32* cmdbuf, u32 size, u32 vo_handle, u32 buf
     return ORBIS_OK;
 }
 
+#if BB_DIAGNOSTICS
+namespace {
+bool GuestSubmitAuditEnabled() {
+    static const char* env = BB_DIAGNOSTIC_ENV("BB_GNM_SUBMIT_AUDIT");
+    return env && env[0] == '1';
+}
+
+thread_local std::uintptr_t guest_submit_pc = 0;
+
+class GuestSubmitCaller {
+public:
+    explicit GuestSubmitCaller(std::uintptr_t pc) : previous(guest_submit_pc) {
+        if (GuestSubmitAuditEnabled() && runtime_image_base && pc >= runtime_image_base &&
+            pc - runtime_image_base < runtime_image_size) {
+            guest_submit_pc = pc;
+        }
+    }
+    ~GuestSubmitCaller() {
+        guest_submit_pc = previous;
+    }
+
+private:
+    std::uintptr_t previous;
+};
+
+// Called with m_submit_lock held. Byte counts cover top-level buffers; indirect work can be
+// attributed separately by following its PM4 packet at the consuming thread.
+void AuditGuestSubmit(u32 count, const u32* draw_bytes, const u32* constant_bytes) {
+    if (!GuestSubmitAuditEnabled()) {
+        return;
+    }
+    struct Stats {
+        u64 submits = 0, buffers = 0, dcb = 0, ccb = 0;
+    };
+    static std::map<std::uintptr_t, Stats> by_caller;
+    static auto report = std::chrono::steady_clock::now();
+    const auto caller = guest_submit_pc ? guest_submit_pc - runtime_image_base : 0;
+    auto& stats = by_caller[caller];
+    ++stats.submits;
+    stats.buffers += count;
+    for (u32 i = 0; i < count; ++i) {
+        stats.dcb += draw_bytes[i];
+        stats.ccb += constant_bytes ? constant_bytes[i] : 0;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - report).count();
+    if (seconds < 5.0) {
+        return;
+    }
+    for (const auto& [pc, total] : by_caller) {
+        std::printf("Guest GNM submit audit: guest+0x%llx %.1f s submits=%llu buffers=%llu "
+                    "dcb_bytes=%llu ccb_bytes=%llu\n", static_cast<unsigned long long>(pc),
+                    seconds, static_cast<unsigned long long>(total.submits),
+                    static_cast<unsigned long long>(total.buffers),
+                    static_cast<unsigned long long>(total.dcb),
+                    static_cast<unsigned long long>(total.ccb));
+    }
+    by_caller.clear();
+    report = now;
+}
+} // namespace
+#endif
+
 static inline s32 PerformSubmit(u32 count, const u32* dcb_gpu_addrs[], u32* dcb_sizes_in_bytes,
                                 const u32* ccb_gpu_addrs[], u32* ccb_sizes_in_bytes) {
+#if BB_DIAGNOSTICS
+    AuditGuestSubmit(count, dcb_sizes_in_bytes, ccb_sizes_in_bytes);
+#endif
     if (DebugState.ShouldPauseInSubmit()) {
         DebugState.PauseGuestThreads();
     }
@@ -2260,6 +2340,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffers(u32 count, u32* dcb_gpu_addrs
                                                    u32* dcb_sizes_in_bytes, u32* ccb_gpu_addrs[],
                                                    u32* ccb_sizes_in_bytes, u32 vo_handle,
                                                    u32 buf_idx, u32 flip_mode, s64 flip_arg) {
+#if BB_DIAGNOSTICS
+    const GuestSubmitCaller audit_caller{reinterpret_cast<std::uintptr_t>(__builtin_return_address(0))};
+#endif
     return sceGnmSubmitAndFlipCommandBuffersForWorkload(
         count, count, dcb_gpu_addrs, dcb_sizes_in_bytes, ccb_gpu_addrs, ccb_sizes_in_bytes,
         vo_handle, buf_idx, flip_mode, flip_arg);
@@ -2268,7 +2351,11 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffers(u32 count, u32* dcb_gpu_addrs
 s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     u32 workload, u32 count, u32* dcb_gpu_addrs[], u32* dcb_sizes_in_bytes, u32* ccb_gpu_addrs[],
     u32* ccb_sizes_in_bytes, u32 vo_handle, u32 buf_idx, u32 flip_mode, s64 flip_arg) {
+#if BB_DIAGNOSTICS
+    const GuestSubmitCaller audit_caller{reinterpret_cast<std::uintptr_t>(__builtin_return_address(0))};
+#endif
     LOG_DEBUG(Lib_GnmDriver, "called [buf = {}]", buf_idx);
+    BB_NVTX_SCOPE(BbNvtx::GuestSubmitFlip, count); // payload: command buffer pairs
 
     if (count != 0) {
         if (!dcb_gpu_addrs) {
@@ -2338,8 +2425,12 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
                                                        u32* dcb_sizes_in_bytes,
                                                        const u32* ccb_gpu_addrs[],
                                                        u32* ccb_sizes_in_bytes) {
+#if BB_DIAGNOSTICS
+    const GuestSubmitCaller audit_caller{reinterpret_cast<std::uintptr_t>(__builtin_return_address(0))};
+#endif
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
+    BB_NVTX_SCOPE(BbNvtx::GuestSubmit, count); // payload: command buffer pairs
 
     if (!dcb_gpu_addrs || !dcb_sizes_in_bytes) {
         LOG_ERROR(Lib_GnmDriver, "dcbGpuAddrs and dcbSizesInBytes must not be NULL");
@@ -2377,6 +2468,9 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
 s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, const u32* dcb_gpu_addrs[],
                                             u32* dcb_sizes_in_bytes, const u32* ccb_gpu_addrs[],
                                             u32* ccb_sizes_in_bytes) {
+#if BB_DIAGNOSTICS
+    const GuestSubmitCaller audit_caller{reinterpret_cast<std::uintptr_t>(__builtin_return_address(0))};
+#endif
     return sceGnmSubmitCommandBuffersForWorkload(count, count, dcb_gpu_addrs, dcb_sizes_in_bytes,
                                                  ccb_gpu_addrs, ccb_sizes_in_bytes);
 }
@@ -2384,6 +2478,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, const u32* dcb_gpu_addrs[
 s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
+    BB_NVTX_SCOPE(BbNvtx::GuestSubmitDone);
     if (BbTrace::enabled) {
         BbTrace::last_submit_done_ns.store(BbTrace::NowNs(), std::memory_order_relaxed);
     }

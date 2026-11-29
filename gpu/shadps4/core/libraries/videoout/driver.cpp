@@ -4,6 +4,7 @@
 
 #include "bbport_threads.h"
 #include "bbport_intro_pacing.h"
+#include "bbport_nvtx.h"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -380,10 +381,13 @@ void VideoOutDriver::Flip(const Request& req) {
     if (BbTrace::enabled) {
         TraceFlip(BbTrace::NowNs(), req.queued_ns, req.guest_flip_ns, req.prep_ns, req.ahead_ns);
     }
+    static u64 nvtx_flips = 0;
+    BbNvtx::Mark(BbNvtx::Flip, ++nvtx_flips);
     // Update HDR status before presenting, then present the frame (bbport: on the swap thread).
     RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr] {
         presenter->SetHDR(hdr);
         const s64 start = BbTrace::enabled ? BbTrace::NowNs() : 0;
+        BB_NVTX_SCOPE(BbNvtx::Present);
         presenter->Present(frame);
         if (BbTrace::enabled) {
             BbTrace::present_ns.store(u64(BbTrace::NowNs() - start), std::memory_order_relaxed);

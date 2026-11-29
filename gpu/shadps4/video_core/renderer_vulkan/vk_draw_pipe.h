@@ -23,6 +23,8 @@
 #include <memory>
 #include <thread>
 #include "bbport_cpu.h"
+#include "bbport_nvtx.h"
+#include "bbport_phase.h"
 
 #include "common/assert.h"
 #include "common/thread.h"
@@ -112,6 +114,7 @@ public:
             return;
         }
         ++drains;
+        BB_NVTX_SCOPE(BbNvtx::ADrain, reason); // payload: PM4 opcode, or Reason (256+)
         const u32 slot = reason < NumReasons ? reason : ReasonRasterizer;
         ++drains_by_reason[slot];
         const u64 start = BbCpu::Cycles();
@@ -137,6 +140,7 @@ public:
         if (Reached(position)) {
             return;
         }
+        BB_NVTX_SCOPE(BbNvtx::AWaitWrite);
         WaitUntilConsumed(position);
     }
 
@@ -152,8 +156,8 @@ public:
     /// Statistics (stage A): packets, drains that had to wait, cycles waited, cycles stage B
     /// spent running packets.
     u64 packets = 0, drains = 0, drain_cycles = 0;
-    /// Stage B adds to it after every packet: a cache line of its own, apart from stage A's counters above and its
-    /// write position below (sharing one cost both stages a cache miss per packet).
+    /// Stage B publishes its running total for frame statistics on a separate cache line.
+    /// Sharing a line with stage A costs both stages a cache miss per packet.
     alignas(64) std::atomic<u64> busy_cycles{0};
     char busy_cycles_line[56]{};
 
@@ -228,9 +232,13 @@ private:
             BbThreads::ReserveCoreForCurrentThread(BbThreads::kDrawThread);
         }
         on_stage_b = true;
+        BbPhase::MarkThread(); // BB_B_PHASES (profiling builds)
         stage_b_tid.store(static_cast<u32>(gettid()), std::memory_order_release);
         BbStats::pipe_stage_b.store(static_cast<u32>(gettid()), std::memory_order_relaxed);
+        const bool measure_busy = BB_DIAGNOSTIC_ENV("BB_FRAME_STATS") != nullptr;
+        u64 busy_total = 0;
         u64 at = 0;
+        bool busy_open = false;
         while (true) {
             // Packets follow each other within microseconds while a frame is decoded: spin,
             // and sleep only after a longer pause (between frames).
@@ -268,16 +276,27 @@ private:
                 PublishConsumed(at);
                 continue;
             }
-            const u64 start = BbCpu::Cycles();
+            // Profiling: one range per run of packets, opened at the first packet after a pause and closed
+            // when the ring runs dry. Outside it this thread spins or sleeps (the OS still shows it running
+            // while it spins).
+            if (!busy_open && BbNvtx::On(BbNvtx::BBusy)) {
+                BbNvtx::Push(BbNvtx::BBusy);
+                busy_open = true;
+            }
+            const u64 start = measure_busy ? BbCpu::Cycles() : 0;
             const bool check = BbStats::PipeCheckEnabled();
             if (check) {
                 BbStats::pipe_owner.store(static_cast<u32>(gettid()), std::memory_order_release);
             }
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
+            BbPhase::MaybeReport();
             if (check) {
                 BbStats::pipe_owner.store(0, std::memory_order_release);
             }
-            busy_cycles.fetch_add(BbCpu::Cycles() - start, std::memory_order_relaxed);
+            if (measure_busy) {
+                busy_total += BbCpu::Cycles() - start;
+                busy_cycles.store(busy_total, std::memory_order_relaxed);
+            }
             at += header->size;
             // bbport: guest copies this thread queued (BbCopy batches are per thread) must reach the copy pool
             // before stage A can see the ring empty: A drains, then submits or signals the guest, and waits only
@@ -285,6 +304,10 @@ private:
             // geometry and noise textures in DriveClub). Published when the ring runs dry, batched otherwise.
             if (published.load(std::memory_order_acquire) == at) {
                 BbCopy::FlushBatch();
+                if (busy_open) {
+                    BbNvtx::Pop();
+                    busy_open = false;
+                }
             }
             PublishConsumed(at);
         }

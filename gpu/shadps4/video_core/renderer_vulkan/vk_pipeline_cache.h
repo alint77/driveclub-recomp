@@ -45,6 +45,9 @@ struct Program {
         vk::ShaderModule module;
         Shader::StageSpecialization spec;
         u64 cache_hash{};
+        // Module storage can move when another permutation is added. Pipeline selection and
+        // draw-preparation workers borrow this immutable copy, which lives with the module.
+        std::unique_ptr<const Shader::Gcn::FetchShaderData> fetch_shader;
     };
     static constexpr size_t MaxPermutations = 8;
     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
@@ -64,7 +67,11 @@ struct Program {
         : info{stage, l_stage, params} {}
 
     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec, u64 cache_hash) {
-        modules.emplace_back(module, std::move(spec), cache_hash);
+        auto fetch_shader = spec.fetch_shader_data
+                                ? std::make_unique<const Shader::Gcn::FetchShaderData>(
+                                      *spec.fetch_shader_data)
+                                : nullptr;
+        modules.emplace_back(module, std::move(spec), cache_hash, std::move(fetch_shader));
     }
 };
 
@@ -89,11 +96,18 @@ struct PipelineSelection {
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
-    std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
+    const Shader::Gcn::FetchShaderData* fetch_shader{};
     GraphicsPipelineKey graphics_key{};
     bool motion = false;
     DrawIndirectParams draw_indirect_params{};
     struct PrepWorker* worker{}; ///< set: read-only selection for a draw-preparation worker
+
+    struct ColorFormatMemo {
+        u32 key{};
+        Shader::PsColorBuffer format{};
+        u32 write_mask{};
+    };
+    std::array<ColorFormatMemo, AmdGpu::NUM_COLOR_BUFFERS> color_formats{};
 };
 
 /// bbport: a draw-preparation worker's own program state (see vk_draw_prep.h).
@@ -145,7 +159,7 @@ public:
     const ComputePipeline* GetComputePipeline();
 
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule,
-                              std::optional<Shader::Gcn::FetchShaderData>, u64>;
+                              const Shader::Gcn::FetchShaderData*, u64>;
     Result GetProgram(PipelineSelection& sel, Shader::HwStage stage, Shader::SwStage l_stage,
                       const Shader::ShaderParams& params, Shader::Backend::Bindings& binding);
 

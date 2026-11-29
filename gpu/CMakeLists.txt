@@ -39,11 +39,33 @@ elseif (BB_PGO STREQUAL "use" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_compile_options(-fprofile-use=${BB_PGO_DIR} -Wno-profile-instr-missing
                         -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled
                         -Wno-error=backend-plugin)
+    # The profile is not a build input to Ninja: a new default.profdata would otherwise leave every object
+    # file as it was. Its checksum in the flags (and a re-configure when it changes) rebuilds everything.
+    if (EXISTS "${BB_PGO_DIR}/default.profdata")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BB_PGO_DIR}/default.profdata")
+        file(MD5 "${BB_PGO_DIR}/default.profdata" bb_pgo_md5)
+        add_compile_definitions(BB_PGO_PROFILE=0x${bb_pgo_md5})
+    endif()
 elseif (BB_PGO STREQUAL "use")
     # GCC (Linux, .gcda files): partial training keeps unprofiled code optimized normally; counters from
     # concurrent threads can be slightly inconsistent (correction).
     add_compile_options(-fprofile-use=${BB_PGO_DIR} -fprofile-partial-training
                         -fprofile-correction -Wno-missing-profile -Wno-coverage-mismatch)
+endif()
+
+# bbport: profiling builds. BB_NVTX: NVTX ranges for Nsight Systems timelines (shim/bbport_nvtx.h,
+# header-only NVTX3 in third_party/nvtx, Apache-2.0 WITH LLVM-exception); off, every range compiles away.
+# BB_PDB: CodeView debug info and a PDB next to the executable, which Windows profilers (Nsight Systems,
+# WPA) read; the default DWARF in the executable is invisible to them.
+option(BB_NVTX "Build NVTX ranges for Nsight Systems timelines" OFF)
+option(BB_PDB "Emit CodeView debug info and a PDB (Windows profilers)" OFF)
+if (BB_NVTX)
+    add_compile_definitions(BB_NVTX=1)
+    include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvtx/include)
+endif()
+if (BB_PDB)
+    add_compile_options(-gcodeview)
+    add_link_options(-Wl,--pdb=)
 endif()
 
 find_package(Vulkan REQUIRED)

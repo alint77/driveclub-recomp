@@ -1857,7 +1857,13 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
     };
 
     info.AddWait(signal_sema, signal_tick);
-    auto submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
+    // bbport: the graphics queue is externally synchronized. The submission callback this runs from no
+    // longer holds the queue lock (Scheduler::QueueSubmission takes it for the submit only).
+    vk::Result submit_result;
+    {
+        std::scoped_lock lk{Vulkan::Scheduler::submit_mutex};
+        submit_result = instance.GetGraphicsQueue().bindSparse(sparse_info);
+    }
     if (submit_result == vk::Result::eErrorDeviceLost) {
         instance.LogDeviceLost();
     }

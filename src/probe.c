@@ -13,6 +13,9 @@
 #include "guest_cpu.h"
 #include "gpu/bbgpu.h"
 #include "../gpu/shim/bbport_ivy_isa.h"
+#if defined(GUEST_CPU_NATIVE)
+#include "runtime_plane_loop.h"
+#endif
 #if !defined(__GNUC__) || (!defined(__x86_64__) && defined(_WIN32))
 #error This prototype requires GCC or Clang, on x86-64 for MinGW.
 #endif
@@ -1726,6 +1729,19 @@ int main(int argc, char **argv) {
     if (!cpu_only) apply_ui_resolution(image, size);
     if (!cpu_only) apply_raindrop_resolution(image, size);
     if (!cpu_only) apply_cull_scale(image, size);
+#if defined(GUEST_CPU_NATIVE)
+    if (!cpu_only) {
+        const char *plane_loop = getenv("BB_PLANE_CULL_LOOP");
+        if (!plane_loop || plane_loop[0] == '1') {
+            if (size > BB_PLANE_LOOP_OFFSET &&
+                bb_patch_plane_loop(image + BB_PLANE_LOOP_OFFSET, size - BB_PLANE_LOOP_OFFSET)) {
+                puts("BB_PLANE_CULL_LOOP: guest plane loop patched");
+            } else {
+                puts("BB_PLANE_CULL_LOOP: guest plane loop signature did not match");
+            }
+        }
+    }
+#endif
     if (!cpu_only) patch_shared_alloc(image, size);
     if (!cpu_only && !patch_exposure_exact(image, size)) patch_exposure_copy(image, size);
     if (!cpu_only) patch_cloud_get(image, size);

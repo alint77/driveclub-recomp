@@ -20,6 +20,7 @@
 
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_reflex.h"
+#include "video_core/renderer_vulkan/vk_graphics_push_memo.h"
 #include "common/assert.h"
 #include "common/interval_set.h"
 #include "common/unique_function.h"
@@ -643,11 +644,12 @@ public:
         return overflow.back().get();
     }
 
-    void Execute(vk::CommandBuffer cmdbuf) {
+    /// `cmdbuf` is read again for each command: a command may switch the buffer the ones after it
+    /// record into (a queued submission begins the next buffer, Scheduler::FlushAsync).
+    void Execute(const vk::CommandBuffer& cmdbuf) {
         for (CommandBase* command = first; command;) {
             CommandBase* const next = command->next;
-            command->Execute(cmdbuf);
-            command->~CommandBase();
+            command->execute_and_destroy(command, cmdbuf);
             command = next;
         }
         first = last = nullptr;
@@ -675,17 +677,20 @@ private:
     }
 
     struct CommandBase {
-        virtual ~CommandBase() = default;
-        virtual void Execute(vk::CommandBuffer cmdbuf) = 0;
+        void (*execute_and_destroy)(CommandBase*, vk::CommandBuffer);
         CommandBase* next{};
     };
     template <typename Func>
     struct TypedCommand final : CommandBase {
-        explicit TypedCommand(Func&& func_) : func{std::move(func_)} {}
-        explicit TypedCommand(const Func& func_) : func{func_} {}
-        void Execute(vk::CommandBuffer cmdbuf) override {
-            func(cmdbuf);
+        explicit TypedCommand(Func&& func_) : CommandBase{&Run}, func{std::move(func_)} {}
+        explicit TypedCommand(const Func& func_) : CommandBase{&Run}, func{func_} {}
+
+        static void Run(CommandBase* base, vk::CommandBuffer cmdbuf) {
+            auto* command = static_cast<TypedCommand*>(base);
+            command->func(cmdbuf);
+            command->~TypedCommand();
         }
+
         Func func;
     };
 
@@ -709,6 +714,15 @@ public:
     /// Sends the current execution context to the GPU
     /// and increments the scheduler timeline semaphore.
     void Flush();
+
+    /// bbport: Flush() whose submission runs on the recording thread (BB_ASYNC_SUBMIT, default on, with
+    /// threaded recording; otherwise Flush()). The caller does not wait for the recording thread
+    /// to finish the buffer, nor for the driver's submit: it records the next commands at once.
+    /// The tick is taken here as in Flush(), so CurrentTick(), Wait() and IsFree() keep their
+    /// meaning; a Wait() for this tick returns once the recording thread has submitted it and the
+    /// GPU has run it. Every synchronous Flush()/Finish() waits for the recording thread first,
+    /// so the queue still receives this scheduler's submissions in tick order.
+    void FlushAsync();
 
     /// See host_read_barrier.
     void RequestHostReadBarrier() {
@@ -792,7 +806,17 @@ public:
         // bbport: a caller that takes the raw command buffer may record into it. Conservative:
         // over-approximating only keeps the Reflex boundary flush, never drops recorded work.
         has_recorded_work = true;
+        InvalidateGraphicsPushDescriptors();
         return current_cmdbuf;
+    }
+
+    void InvalidateGraphicsPushDescriptors() noexcept {
+        graphics_push_memo.Reset();
+    }
+
+    [[nodiscard]] GraphicsPushMemo::Comparison ObserveGraphicsPushDescriptors(
+        vk::PipelineLayout layout, std::span<const vk::WriteDescriptorSet> writes) noexcept {
+        return graphics_push_memo.Observe(layout, writes);
     }
 
     /// BB_RECORDER_TRACE=1: prints the most frequent CommandBuffer() callers every 2000 calls.
@@ -800,6 +824,7 @@ public:
 
     /// Records `func(vk::CommandBuffer)` in order with other commands. The closure must own
     /// everything it uses (capture by value): it may run later on the recording thread.
+    /// InvalidateGraphicsPushDescriptors() before recording an untracked graphics descriptor update.
     template <typename Func>
     void Record(Func&& func) {
         BB_PIPE_CHECK_OBJ("Scheduler::Record", static_cast<const void*>(this));
@@ -880,7 +905,8 @@ public:
     /// copy threads (BbCopy::Async) must be done before the guest learns the GPU is past them
     /// (it may then rewrite the memory, e.g. UI vertices: flickering) and before the
     /// submission that reads them. Waits for all.
-    void WaitHostCopies();
+    /// `site`: the caller, for profiling (NVTX payload; see the definition).
+    void WaitHostCopies(u32 site = 0);
 
     /// Runs `copy` on the recording thread in order with the commands (the thread spins for
     /// work anyway, so small copies cost no wakeup); WaitHostCopies() covers it.
@@ -958,6 +984,13 @@ public:
 
 private:
     void AllocateWorkerCommandBuffers();
+    /// The recording thread's state for a new command buffer (identity, dynamic state, push memo).
+    void BeginRecordingState();
+    /// Takes a command buffer from the pool and begins it (current_cmdbuf).
+    void BeginCommandBuffer();
+    /// Ends `cmdbuf` and submits it with `info`, signalling `signal_value` on the timeline.
+    void QueueSubmission(vk::CommandBuffer cmdbuf, SubmitInfo& info, u64 signal_value,
+                         bool read_barrier, u64 reflex_id, bool out_of_band, bool present_queue);
 
     std::unique_ptr<RecordChunk> AcquireChunk();
 
@@ -994,6 +1027,7 @@ private:
     DynamicState dynamic_state;
     SubmitFunc on_submit{};
     vk::CommandBuffer current_cmdbuf;
+    GraphicsPushMemo graphics_push_memo;
     /// bbport: the recording identity state machine (see vk_reflex.h). It applies an accepted
     /// submission identity immediately and keeps it across every allocation of that submission.
     Reflex::RecordingIdentity recording_id;
@@ -1046,6 +1080,7 @@ private:
     // bbport: whether recorder_thread runs, read on every Record(). std::jthread::joinable()
     // compares thread ids, which on Windows (libc++ over winpthreads) costs two system calls.
     bool recording_threaded{false};
+    bool async_submit{false}; ///< BB_ASYNC_SUBMIT (default on with threaded recording; FlushAsync)
     std::jthread recorder_thread;
     tracy::VkCtxScope* profiler_scope{};
 };

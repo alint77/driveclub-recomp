@@ -12,6 +12,7 @@
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "bbport_frametrace.h"
+#include "bbport_nvtx.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
 
@@ -106,6 +107,20 @@ static bool TestWaitRegMem(const PM4CmdWaitRegMem* wait, std::span<const u32> re
     }
     return wait->TestValue(value);
 }
+
+// bbport: a wait on guest memory is an ordering point for constant reuse (Rasterizer::RingSyncPoint) when it
+// begins (the wait yields: other queues run meanwhile) and when it ends (the guest wrote what it waited for).
+struct RingSyncScope {
+    Vulkan::Rasterizer* rasterizer;
+    explicit RingSyncScope(Vulkan::Rasterizer* r) : rasterizer{r} {
+        if (rasterizer) rasterizer->RingSyncPoint(1);
+    }
+    ~RingSyncScope() {
+        if (rasterizer) rasterizer->RingSyncPoint(1);
+    }
+    RingSyncScope(const RingSyncScope&) = delete;
+    RingSyncScope& operator=(const RingSyncScope&) = delete;
+};
 
 // bbport: BB_FRAME_STATS time of a WAIT_REG_MEM whose first test failed ([0] graphics, [1] compute).
 struct WaitRegMemTimer {
@@ -245,6 +260,9 @@ void Liverpool::ProcessCommands() {
             command_queue.pop();
             --num_commands;
         }
+        if (rasterizer) {
+            rasterizer->RingSyncPoint(4); // commands from other threads (memory maps, uploads)
+        }
         callback();
     }
 }
@@ -267,6 +285,7 @@ void Liverpool::Process(std::stop_token stoken) {
     while (!stoken.stop_requested()) {
         {
             const auto idle_start = BB_DIAGNOSTICS ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            BB_NVTX_SCOPE(BbNvtx::AWaitGuest);
             std::unique_lock lk{submit_mutex};
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
@@ -299,7 +318,11 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
                 task = queue.submits.front();
             }
-            task.resume();
+            {
+                // Runs the submission until it ends or yields (payload: queue).
+                BB_NVTX_SCOPE(BbNvtx::ASubmission, static_cast<u64>(curr_qid));
+                task.resume();
+            }
 
             if (task.done()) {
                 task.destroy();
@@ -314,6 +337,7 @@ void Liverpool::Process(std::stop_token stoken) {
         }
 
         if (submit_done) {
+            BB_NVTX_SCOPE(BbNvtx::ASubmitDone);
             VideoCore::EndCapture();
             if (rasterizer) {
                 rasterizer->OnSubmit();
@@ -425,7 +449,7 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
         rasterizer.SignalAfterHostCopies([eop] { SignalEop(eop); });
     } else {
         // Labels are written in order: not before the ones deferred to the recording thread.
-        rasterizer.WaitHostCopies();
+        rasterizer.WaitHostCopies(4);
         rasterizer.WaitDeferredSignals();
         SignalEop(eop);
     }
@@ -474,7 +498,7 @@ struct ComputeReleaseMem {
 void RunComputeReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto& task = *reinterpret_cast<const ComputeReleaseMem*>(data);
     // Copies deferred to the recording thread, and fences deferred to it, precede writes the guest sees.
-    rasterizer.WaitHostCopies();
+    rasterizer.WaitHostCopies(3);
     rasterizer.WaitDeferredSignals();
     rasterizer.ProcessDownloadImages();
     task.packet.SignalFence(
@@ -514,7 +538,7 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(data);
     // Copies deferred to the recording thread, and fences deferred to it (RecorderFences),
     // precede writes the guest sees.
-    rasterizer.WaitHostCopies();
+    rasterizer.WaitHostCopies(1);
     rasterizer.WaitDeferredSignals();
     BbWriteLog::Note(write_data->Address<u64>(), write_data->data,
                      (header->type3.count.Value() - 2) * sizeof(u32), BbWriteLog::WriteData);
@@ -525,7 +549,7 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
 void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto& event_eos = *reinterpret_cast<const PM4CmdEventWriteEos*>(data);
     // Copies deferred to the recording thread precede writes the guest sees.
-    rasterizer.WaitHostCopies();
+    rasterizer.WaitHostCopies(2);
     rasterizer.WaitDeferredSignals();
     rasterizer.ProcessDownloadImages();
     event_eos.SignalFence([](void* address, u64 value, u32 num_bytes) {
@@ -628,6 +652,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
             }();
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
             if (rasterizer) {
+                // The dump rewrites guest memory later draws may bind as constants (written just below, in order).
+                rasterizer->RingDumpWrite(dump_const->Address<u64>(), dump_const->Size());
                 if (!no_drain || BbStats::ce_dump_conflict.load(std::memory_order_relaxed)) {
                     rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonConstRam);
                 } else {
@@ -919,6 +945,9 @@ void ScanDcb(std::span<const u32> dcb, int depth) {
 Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
                                            u64 seq, u64 frame_id) {
     FIBER_ENTER(dcb_task_name);
+    if (rasterizer) {
+        rasterizer->RingSyncPoint(3); // the guest wrote memory before submitting (BB_RING_DEDUP)
+    }
     // Top-level buffers enqueued for the draw preparation workers (nested IBs are not).
     Vulkan::DrawPreparation* draw_prep =
         seq != NoSeq && rasterizer ? &rasterizer->GetDrawPreparation() : nullptr;
@@ -1453,6 +1482,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::WaitRegMem: {
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                const RingSyncScope ring_sync{rasterizer};
                 // ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
                 // Optimization: VO label waits are special because the emulator
                 // will write to the label when presentation is finished. So if
@@ -1464,6 +1494,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     if (rasterizer) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                     }
+                    BB_NVTX_SCOPE(BbNvtx::AWaitVoLabel);
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
                     break;
                 }
@@ -1480,8 +1511,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // catch up before yielding to other queues.
                 u32 polls = 0;
                 WaitRegMemTimer timer{0};
+                // Profiling: an instant marker, not a range: the wait yields this coroutine, and a range open
+                // across the yield would interleave with the submission range of the thread's NVTX stack.
+                bool wrm_marked = false;
                 while (!TestWaitRegMem(wait_reg_mem, regs.reg_array, polls, rasterizer)) {
                     timer.Begin();
+                    if (!wrm_marked) {
+                        wrm_marked = true;
+                        BbNvtx::Mark(BbNvtx::AWaitRegMem, wait_reg_mem->Address<VAddr>());
+                    }
                     if (rasterizer && !rasterizer->DrawPipeIdle()) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                         continue;
@@ -1589,6 +1627,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 template <bool is_indirect>
 Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     FIBER_ENTER(acb_task_name[vqid]);
+    if (rasterizer) {
+        rasterizer->RingSyncPoint(3); // the guest wrote memory before submitting (BB_RING_DEDUP)
+    }
     auto& queue = asc_queues[{vqid}];
 
     struct IndirectPatch {
@@ -1897,7 +1938,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             // bbport: copies deferred to the recording thread precede writes the guest sees, and
             // so do graphics fences deferred to it (the pipe was drained before this packet).
             if (rasterizer) {
-                rasterizer->WaitHostCopies();
+                rasterizer->WaitHostCopies(5);
                 rasterizer->WaitDeferredSignals();
             }
             const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
@@ -1924,6 +1965,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::WaitRegMem: {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+            const RingSyncScope ring_sync{rasterizer};
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             u32 polls = 0;
             WaitRegMemTimer timer{1};
@@ -1953,7 +1995,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             // bbport: copies deferred to the recording thread precede writes the guest sees, and
             // so do graphics fences deferred to it (the pipe was drained before this packet).
             if (rasterizer) {
-                rasterizer->WaitHostCopies();
+                rasterizer->WaitHostCopies(5);
                 rasterizer->WaitDeferredSignals();
             }
             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
