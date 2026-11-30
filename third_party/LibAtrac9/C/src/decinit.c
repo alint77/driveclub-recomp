@@ -26,11 +26,24 @@ static int BlockTypeToChannelCount(BlockType blockType);
 
 At9Status InitDecoder(Atrac9Handle* handle, unsigned char* configData, int wlength)
 {
+	/* bbport: the tables are global and depend only on the frame size, so they are generated once (per size) instead
+	 * of at every decoder initialization: the port initializes a decoder at every voice reset. Two threads that both
+	 * see a table missing write the same values, as every initialization did before. */
+	static int mdct_ready[16], shared_ready;
 	ERROR_CHECK(InitConfigData(&handle->Config, configData));
 	ERROR_CHECK(InitFrame(handle));
-	InitMdctTables(handle->Config.FrameSamplesPower);
-	InitHuffmanCodebooks();
-	GenerateGradientCurves();
+	const int power = handle->Config.FrameSamplesPower;
+	if (power < 0 || power >= 16 || !__atomic_load_n(&mdct_ready[power], __ATOMIC_ACQUIRE))
+	{
+		InitMdctTables(power);
+		if (power >= 0 && power < 16) __atomic_store_n(&mdct_ready[power], 1, __ATOMIC_RELEASE);
+	}
+	if (!__atomic_load_n(&shared_ready, __ATOMIC_ACQUIRE))
+	{
+		InitHuffmanCodebooks();
+		GenerateGradientCurves();
+		__atomic_store_n(&shared_ready, 1, __ATOMIC_RELEASE);
+	}
 	handle->Wlength = wlength;
 	handle->Initialized = 1;
 	return ERR_SUCCESS;

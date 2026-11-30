@@ -722,7 +722,12 @@ struct Pass {
     u32 width = 0, height = 0, colors = 0;
     bool depth = false;
 };
-inline std::array<Level, 3> levels;
+// 0-2 from Note (pass, pipeline, textures); 3-5 from Finish, at the draw's resource binding: buffer descriptors,
+// push constants, vertex/index buffers (handles and vertex offsets; index offset and counts may differ). A run at
+// level 5 could be one multi-draw.
+inline std::array<Level, 7> levels; // 6: textures + push data, buffers ignored
+inline u64 pending_key = 0;
+inline bool pending = false;
 inline std::unordered_map<u64, Pass> passes;
 inline u64 frames = 0, draws = 0, images = 0;
 inline u64 last_hits = 0, last_misses = 0, last_revalidated = 0;
@@ -739,6 +744,36 @@ inline void EndRun(Level& level) {
 
 inline void Frame() {
     ++frames;
+}
+
+/// The rest of a noted draw's keys (levels 3-5), when it binds its resources.
+inline void Finish(u64 buffers_key, u64 push_key, u64 geometry_key) {
+    if (!pending) {
+        return;
+    }
+    pending = false;
+    u64 key = pending_key;
+    const u64 parts[3] = {buffers_key, push_key, geometry_key};
+    for (u32 i = 3; i < 6; ++i) {
+        key = (key ^ parts[i - 3]) * 0xFF51AFD7ED558CCDull + i;
+        auto& level = levels[i];
+        if (level.len && level.key == key) {
+            ++level.len;
+        } else {
+            EndRun(level);
+            level.key = key;
+            level.len = 1;
+        }
+    }
+    const u64 tex_push = (pending_key ^ push_key) * 0xC2B2AE3D27D4EB4Full + 6;
+    auto& level = levels[6];
+    if (level.len && level.key == tex_push) {
+        ++level.len;
+    } else {
+        EndRun(level);
+        level.key = tex_push;
+        level.len = 1;
+    }
 }
 
 inline void Note(const GraphicsPipeline* pipeline, const RenderState& state, u64 set_hits, u64 set_misses,
@@ -769,6 +804,8 @@ inline void Note(const GraphicsPipeline* pipeline, const RenderState& state, u64
             level.len = 1;
         }
     }
+    pending_key = keys[2];
+    pending = true;
     auto& pass = passes[pass_key];
     ++pass.draws;
     pass.width = state.width;
@@ -785,8 +822,10 @@ inline void Note(const GraphicsPipeline* pipeline, const RenderState& state, u64
     const double f = double(frames);
     std::printf("Draw census: %.0f draws/frame, %.1f textures/draw, %zu passes, %.1f passes/frame\n", draws / f,
                 double(images) / std::max<u64>(1, draws), passes.size(), passes.size() / f);
-    static constexpr const char* names[3] = {"same pass", "+ same pipeline", "+ same textures"};
-    for (u32 i = 0; i < 3; ++i) {
+    static constexpr const char* names[7] = {"same pass", "+ same pipeline", "+ same textures",
+                                             "+ same buffers", "+ same push data", "+ same vtx/idx bufs",
+                                             "tex + push only"};
+    for (u32 i = 0; i < 7; ++i) {
         auto& level = levels[i];
         u64 total = 0;
         for (const u64 d : level.draws_in) {
@@ -845,7 +884,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     }
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
+    BbPhase::Seq rgseq; // BB_B_PHASES (profiling builds), stage A: per ring buffer
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
+        rgseq.Next(BbPhase::ARgMemo);
         const bool motion_blur = MotionBlurConstants(stage, index, size);
         // bbport: the bindings the CPU reads again (the anti-aliasing camera check's 416/512-byte slots 0 and 1, the
         // 864-byte camera motion constants, the cube prefilter's LOD, the motion-blur correction) are written to the
@@ -898,10 +939,14 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
                 if (memo->epoch == ring_epoch) {
                     constant_ring->Pin(memo->at);
                     out.push_back({index, static_cast<u32>(size), memo->offset, address, memo->host_copy});
+                    BbPhase::Note(BbPhase::EvRingReuse);
                     return;
                 }
             }
         }
+        rgseq.Next(BbPhase::ARgCopy);
+        BbPhase::Note(BbPhase::EvRingCopy);
+        BbPhase::Note(BbPhase::EvRingBytes, size);
         const auto offset = constant_ring->Allocate(size, alignment);
         if (!offset) {
             return;
@@ -913,6 +958,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         } else {
             memory->CopySparseMemory(address, write, size);
         }
+        rgseq.Next(BbPhase::ARgFinish);
         if (memo) {
             u64 hash = 0;
             if (ring_dedup == 2) {
@@ -942,6 +988,7 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
         out.push_back({index, static_cast<u32>(size), *offset, address, host_read});
     };
     for (u32 index = 0; index < stage.buffers.size(); ++index) {
+        rgseq.Next(BbPhase::ARgCheck);
         const auto& desc = stage.buffers[index];
         if (desc.IsSpecial()) {
             if (desc.buffer_type == Shader::BufferType::Flatbuf &&
@@ -1869,6 +1916,36 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         }
     }
     bseq.Next(BbPhase::PipelineBind);
+#if BB_NVTX
+    if (DrawCensus::On()) {
+        // Levels 3-5 of the census: what else consecutive draws would have to share to be merged.
+        u64 buffers_key = 0;
+        for (u32 i = 0; i < set_write_index; ++i) {
+            const auto& w = set_writes[i];
+            if (!w.pBufferInfo && !w.pTexelBufferView) {
+                continue; // images: level 2
+            }
+            u64 h = u64(w.dstBinding) << 32 | u64(w.descriptorType);
+            if (w.pBufferInfo) {
+                h ^= XXH3_64bits(w.pBufferInfo, w.descriptorCount * sizeof(vk::DescriptorBufferInfo));
+            }
+            if (w.pTexelBufferView) {
+                h ^= XXH3_64bits(w.pTexelBufferView, w.descriptorCount * sizeof(vk::BufferView)) * 5;
+            }
+            buffers_key = (buffers_key ^ h) * 0xFF51AFD7ED558CCDull;
+        }
+        const u64 push_key = XXH3_64bits(&push_data, sizeof(push_data));
+        u64 geometry_key = XXH3_64bits(vertex_binds.host_buffers.data(),
+                                       vertex_binds.host_buffers.size() * sizeof(vk::Buffer)) ^
+                           XXH3_64bits(vertex_binds.host_offsets.data(),
+                                       vertex_binds.host_offsets.size() * sizeof(vk::DeviceSize)) * 3;
+        if (is_indexed) {
+            geometry_key ^= (reinterpret_cast<u64>(static_cast<VkBuffer>(index_bind.handle)) ^
+                             u64(index_bind.type) << 60) * 7;
+        }
+        DrawCensus::Finish(buffers_key, push_key, geometry_key);
+    }
+#endif
     pipeline->BindResources(
         std::span<vk::WriteDescriptorSet>{set_writes.data(), set_write_index}, push_data);
     // bbport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted

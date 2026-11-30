@@ -58,6 +58,15 @@ struct Program {
     /// bbport (BB_SPEC_MEMO): the specialization inputs of the lookup that chose `last_used`.
     Shader::StageSpecializationKey memo_key;
     bool memo_valid = false;
+    /// bbport (BB_SPEC_RECENT): earlier memo keys and the permutation each chose, checked when `memo_key`
+    /// differs, before a key and a specialization are built again (a program alternating between a few
+    /// permutations).
+    struct RecentKey {
+        Shader::StageSpecializationKey key;
+        size_t idx = 0;
+    };
+    std::vector<RecentKey> recent_keys;
+    u32 recent_next = 0;
     /// bbport: `info` as translated, for draw-preparation workers (they must not read `info`,
     /// whose user data the GPU thread rewrites every draw). Guarded by programs_mutex.
     std::unique_ptr<Shader::Info> info_template;

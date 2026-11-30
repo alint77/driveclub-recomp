@@ -20,7 +20,8 @@ static size_t handler_count, handler_capacity, calls_init, calls_atexit, calls_c
 static uint64_t capabilities;
 static _Atomic size_t guards_acquired, guards_released;
 static uint64_t stack_canary;
-static _Atomic size_t memory_calls;
+/* bbport: no call counter in the memory functions: one shared atomic, bumped by every guest memcpy, memset, memmove
+ * and memcmp on every thread, was about 2% of a CPU (its cache line moving between cores). */
 /* Dynamic TLS of linked modules: module IDs 2..7 (1 is the eboot's static TLS). */
 #define TLS_MODULES 16
 static struct { const void *data; uint64_t filesz, memsz; } tls_modules[TLS_MODULES];
@@ -83,7 +84,6 @@ void runtime_report(void) {
     runtime_pad_report();
     runtime_savedata_report();
     runtime_file_report();
-    printf("Runtime: memory operations=%zu\n", (size_t)memory_calls);
 }
 static ABI void init_env(void) {
     /* prepare.py verified the supplied libc export consists of exactly C3. */
@@ -183,7 +183,6 @@ static void memops_copy(void *dst, const void *src, size_t size) {
     }
 }
 static ABI void *guest_memset(void *dst, int value, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
     if (size >= MEMOPS_MIN && bbgpu_guest_gpu_pages((uintptr_t)dst, size)) {
         memset(memops_a, value, size < MEMOPS_CHUNK ? size : MEMOPS_CHUNK);
         for (size_t done = 0; done < size;) {
@@ -196,7 +195,6 @@ static ABI void *guest_memset(void *dst, int value, size_t size) {
     return memset(dst, value, size);
 }
 static ABI void *guest_memcpy(void *dst, const void *src, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
     if (size >= MEMOPS_MIN &&
         (bbgpu_guest_gpu_pages((uintptr_t)dst, size) || bbgpu_guest_gpu_pages((uintptr_t)src, size))) {
         memops_copy(dst, src, size); /* memcpy ranges do not overlap: chunk by chunk is the same copy */
@@ -205,7 +203,6 @@ static ABI void *guest_memcpy(void *dst, const void *src, size_t size) {
     return memcpy(dst, src, size);
 }
 static ABI void *guest_memmove(void *dst, const void *src, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
     /* Overlapping moves keep the CRT (a forward chunked copy could read bytes it already overwrote). */
     const uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
     if (size >= MEMOPS_MIN && (d + size <= s || s + size <= d) &&
@@ -216,7 +213,6 @@ static ABI void *guest_memmove(void *dst, const void *src, size_t size) {
     return memmove(dst, src, size);
 }
 static ABI int guest_memcmp(const void *a, const void *b, size_t size) {
-    atomic_fetch_add_explicit(&memory_calls,1,memory_order_relaxed);
     if (size >= MEMOPS_MIN &&
         (bbgpu_guest_gpu_pages((uintptr_t)a, size) || bbgpu_guest_gpu_pages((uintptr_t)b, size))) {
         for (size_t done = 0; done < size;) {

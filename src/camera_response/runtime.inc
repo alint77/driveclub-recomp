@@ -4,9 +4,49 @@
 #include <math.h>
 #include "camera-fix-bootstrap.inc"
 #include "head-staged-publication-api.inc"
-static int camera_pose_read(uintptr_t address,void *out,size_t size) {
+/* bbport: guest reads are plain copies that a fault turns into "unreadable": probe.c's handler resumes the thread
+ * at the recovery point, as for copy_guest (runtime_exit.c) and the GPU's speculative reads. ReadProcessMemory
+ * gave the same answers with a kernel call per read: about 8% of a CPU in a race, mostly on the game's main thread.
+ * BB_CAMERA_READ_VERIFY=1 also reads each range with ReadProcessMemory and counts the differences. */
+static int camera_pose_read_kernel(uintptr_t address,void *out,size_t size) {
     SIZE_T got=0;
     return address>=0x10000 && ReadProcessMemory(GetCurrentProcess(),(void *)address,out,size,&got) && got==size;
+}
+static int camera_pose_read_direct(uintptr_t address,void *out,size_t size) {
+    if (address<0x10000 || address+size<address) return 0;
+    sigjmp_buf recovery;
+    sigjmp_buf *previous=runtime_fault_recover;
+    if (sigsetjmp(recovery,1)) { runtime_fault_recover=previous; return 0; }
+    runtime_fault_recover=&recovery;
+    memcpy(out,(const void *)address,size);
+    runtime_fault_recover=previous;
+    return 1;
+}
+static void camera_pose_read_check(uintptr_t address,const void *out,size_t size,int ok) {
+    static volatile LONG64 reads,answers,bytes,moved;
+    unsigned char kernel[256];
+    if (size>sizeof(kernel)) return;
+    const int kernel_ok=camera_pose_read_kernel(address,kernel,size);
+    const LONG64 n=InterlockedIncrement64(&reads);
+    if (kernel_ok!=ok) {
+        if (InterlockedIncrement64(&answers)<=8)
+            printf("Camera reads: %#llx+%zu readable %d, ReadProcessMemory %d\n",(unsigned long long)address,size,ok,kernel_ok);
+    } else if (ok && memcmp(kernel,out,size)) {
+        unsigned char again[256];
+        /* Another thread wrote the bytes between the two reads when a third read matches the direct one. */
+        if (camera_pose_read_kernel(address,again,size) && !memcmp(again,kernel,size)) InterlockedIncrement64(&bytes);
+        else InterlockedIncrement64(&moved);
+    }
+    if (!(n&((1<<18)-1)))
+        printf("Camera reads: %lld verified, %lld readability differences, %lld byte differences, %lld changing\n",
+               (long long)n,(long long)answers,(long long)bytes,(long long)moved);
+}
+static int camera_pose_read(uintptr_t address,void *out,size_t size) {
+    static int verify=-1;
+    if (verify<0) { const char *v=getenv("BB_CAMERA_READ_VERIFY"); verify=v && *v=='1'; }
+    const int ok=camera_pose_read_direct(address,out,size);
+    if (verify) camera_pose_read_check(address,out,size,ok);
+    return ok;
 }
 static void *camera_rate_hook(size_t,const unsigned char *,size_t,uintptr_t);
 /* Private source-only callbacks; no guest getters, native hooks or raw writes. */

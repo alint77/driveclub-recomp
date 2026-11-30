@@ -1037,12 +1037,38 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
 #if BB_DIAGNOSTICS
     static u64 direct_checks = 0;
 #endif
+    // BB_SPEC_RECENT=N (default 8, 0 = off): up to N earlier memo keys per program are checked before a miss
+    // rebuilds the key and the specialization: programs alternate between a few permutations. Eight-car race:
+    // 85.3% -> 96.7% of lookups reused a permutation, the lookup step 0.42 -> 0.40 us on stage A (~0.1 ms a
+    // frame). BB_SPEC_RECENT_VERIFY=1 rebuilds the specialization of every hit found this way and counts
+    // differences (the "checked hits differed" of the Spec memo line): 0.
+    // Tried and dropped: comparing the flattened user data bytes against the last match (exact, but the game
+    // gives most draws new constant buffer addresses, which the key ignores: 24% hits, the step 13% slower).
+    static const u32 spec_recent = [] {
+        const char* env = std::getenv("BB_SPEC_RECENT");
+        return env ? static_cast<u32>(std::clamp(std::atoi(env), 0, 16)) : 8u;
+    }();
+    static const bool recent_verify = std::getenv("BB_SPEC_RECENT_VERIFY") != nullptr;
+    const size_t memo_idx_before = program->last_used;
+    bool recent_hit = false;
     const Shader::StageSpecializationKey* new_key = nullptr;
     if (spec_memo != 0 && Shader::StageSpecializationKey::Supported(info)) {
         const bool can_reuse = program->memo_valid && program->last_used < program->modules.size();
         const bool direct = spec_memo >= 3;
         const bool verify_direct = BB_DIAGNOSTICS && spec_memo == 4;
         bool hit = direct && can_reuse && program->memo_key.Matches(info, runtime_info, binding);
+        if (!hit && spec_recent && direct && !verify_direct && can_reuse) {
+            for (auto& recent : program->recent_keys) {
+                if (recent.idx < program->modules.size() && recent.key.Matches(info, runtime_info, binding)) {
+                    // The matching key becomes the memo key; the memo key takes its place in the list.
+                    std::swap(recent.key, program->memo_key);
+                    std::swap(recent.idx, program->last_used);
+                    hit = recent_hit = true;
+                    break;
+                }
+            }
+            BbPhase::Note(recent_hit ? BbPhase::EvSpecRecentHit : BbPhase::EvSpecMiss);
+        }
         if (!hit || verify_direct) {
             thread_local Shader::StageSpecializationKey key;
             key.Build(info, runtime_info, binding);
@@ -1070,7 +1096,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         }
         if (hit) {
             const size_t idx = program->last_used;
-            if (spec_memo == 2 || verify_direct) {
+            if (spec_memo == 2 || verify_direct || (recent_hit && recent_verify)) {
                 const bool same_spec = program->modules[idx].spec ==
                                        Shader::StageSpecialization(info, runtime_info, profile, binding);
                 memo_mismatches += !same_spec;
@@ -1113,6 +1139,14 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
         perm_hash = it->cache_hash;
     }
     if (new_key) {
+        if (spec_recent && program->memo_valid && memo_idx_before < program->modules.size()) {
+            // The memo key is replaced: keep it in the list (the oldest entry goes once the list is full).
+            auto* slot = program->recent_keys.size() < spec_recent
+                             ? &program->recent_keys.emplace_back()
+                             : &program->recent_keys[program->recent_next++ % spec_recent];
+            std::swap(slot->key, program->memo_key);
+            slot->idx = memo_idx_before;
+        }
         program->memo_key = *new_key;
         program->memo_valid = true;
         program->last_used = perm_idx;

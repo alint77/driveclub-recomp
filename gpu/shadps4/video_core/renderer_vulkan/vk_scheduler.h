@@ -18,6 +18,7 @@
 #include <thread>
 #include <queue>
 
+#include "bbport_phase.h"
 #include "bbport_toggles.h"
 #include "video_core/renderer_vulkan/vk_reflex.h"
 #include "video_core/renderer_vulkan/vk_graphics_push_memo.h"
@@ -647,6 +648,23 @@ public:
     /// `cmdbuf` is read again for each command: a command may switch the buffer the ones after it
     /// record into (a queued submission begins the next buffer, Scheduler::FlushAsync).
     void Execute(const vk::CommandBuffer& cmdbuf) {
+#if BB_NVTX
+        if (BbPhase::counting) {
+            // BB_B_PHASES (profiling builds): each command's time, by type ("R cmds").
+            for (CommandBase* command = first; command;) {
+                CommandBase* const next = command->next;
+                const void* const fn = reinterpret_cast<const void*>(command->execute_and_destroy);
+                const std::uint64_t t0 = __rdtsc();
+                command->execute_and_destroy(command, cmdbuf);
+                BbPhase::NoteCmd(fn, __rdtsc() - t0);
+                command = next;
+            }
+            first = last = nullptr;
+            used = 0;
+            overflow.clear();
+            return;
+        }
+#endif
         for (CommandBase* command = first; command;) {
             CommandBase* const next = command->next;
             command->execute_and_destroy(command, cmdbuf);

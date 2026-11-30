@@ -99,6 +99,12 @@ enum Id : std::uint32_t {
     APlFlat,       //         program lookup and RefreshFlatBuf (resource table walk) per stage
     APlMemo,       //         specialization memo check and binding (or the full specialization)
     APlTail,       //       pipeline lookup: after the stages (key tail, last-key check, map)
+    ARgCheck,      //          ring copies: per buffer, sharp, clamp and GPU-write checks
+    ARgMemo,       //          ring copies: memo lookup (and the reuse when it hits)
+    ARgCopy,       //          ring copies: Allocate and the copy from guest memory
+    ARgFinish,     //          ring copies: memo store, host copy, flush, binding
+    RIdle,         // VkRecorder: spinning or sleeping for a chunk
+    RExecute,      // VkRecorder: executing a chunk's commands (each command's own time: "R cmds")
     Count
 };
 
@@ -125,7 +131,9 @@ inline constexpr const char* kNames[Count] = {
     "    a draw", "      a filters", "      a pipeline lookup", "      a post draw", "        a pd prep",
     "        a pd ring copies", "        a pd pack", "        a pd after", "  a submit end",
     "  a acb packet", "        a pl key", "        a pl stages", "          a pl runtime info",
-    "          a pl program and flat buf", "          a pl spec memo", "        a pl tail"};
+    "          a pl program and flat buf", "          a pl spec memo", "        a pl tail",
+    "          a ring check", "          a ring memo", "          a ring copy", "          a ring finish",
+    "r idle", "r execute"};
 static_assert(kNames[Count - 1] != nullptr);
 
 inline bool Enabled() {
@@ -160,13 +168,17 @@ enum Event : std::uint32_t {
     EvTexFind,       //   and those that ran FindImage
     EvTexDescMiss,   //   CachedImageDescEntry built a new entry
     EvTcSwap, EvTcReg, EvTcUnreg, // texture cache: depth form swaps, image registrations, unregistrations (stage B)
+    EvRingReuse, EvRingCopy, EvRingBytes,             // stage A: ring bindings reused, copied, bytes copied
+    EvSpecRecentHit, EvSpecMiss,                      // stage A: BB_SPEC_RECENT hits, and misses after it
     EvCount
 };
 inline constexpr const char* kEventNames[EvCount] = {
     "vx draws", "vx ranges", "vx small ranges", "stream copies", "stream bytes", "stream <=256",
     "stream 257-2K", "stream clean", "upload copies", "upload bytes", "image copies", "eops", "eop recorder waits",
     "reuse dup-in-frame B", "reuse static B", "reuse changed B", "reuse new B",
-    "upload dup-in-frame B", "upload static B", "upload changed B", "upload new B", "tex memo", "tex find", "tex desc new", "depth swaps", "registers", "unregisters"};
+    "upload dup-in-frame B", "upload static B", "upload changed B", "upload new B", "tex memo", "tex find", "tex desc new", "depth swaps", "registers", "unregisters",
+    "ring reuses", "ring copies", "ring copy bytes",
+    "spec recent hits", "spec misses"};
 /// Frames seen by stage B (flips), for the reuse classification.
 inline std::uint64_t frame = 0;
 /// One set of counters per stage thread: stage B (the draw recording thread) and stage A (the GPU command thread).
@@ -177,7 +189,7 @@ struct Counters {
     std::uint64_t tsc_start = 0;
     std::uint32_t tick = 0;
 };
-inline Counters stage_a{'A'}, stage_b{'B'};
+inline Counters stage_a{'A'}, stage_b{'B'}, stage_r{'R'};
 inline thread_local Counters* mine = nullptr;
 inline void Note(Event e, std::uint64_t n = 1) {
     if (counting) {
@@ -192,6 +204,20 @@ struct TaskStat {
     std::uint64_t cycles, calls;
 };
 inline TaskStat task_stats[32]{};
+/// VkRecorder (stage 'R'): time per recorded command type, keyed by its thunk (one per lambda type).
+inline TaskStat cmd_stats[512]{};
+inline void NoteCmd(const void* fn, std::uint64_t c) {
+    std::size_t i = (reinterpret_cast<std::uintptr_t>(fn) >> 4) & 511;
+    for (std::size_t n = 0; n < 512; ++n, i = (i + 1) & 511) {
+        auto& t = cmd_stats[i];
+        if (t.fn == fn || !t.fn) {
+            t.fn = fn;
+            t.cycles += c;
+            ++t.calls;
+            return;
+        }
+    }
+}
 inline void NoteTask(const void* fn, std::uint64_t c) {
     for (auto& t : task_stats) {
         if (t.fn == fn || !t.fn) {
@@ -238,7 +264,7 @@ struct DispatchMark {
 
 /// Called by a stage thread when it starts: 'B' the draw recording thread, 'A' the GPU command thread.
 inline void MarkThread(char stage = 'B') {
-    mine = Enabled() ? (stage == 'A' ? &stage_a : &stage_b) : nullptr;
+    mine = Enabled() ? (stage == 'A' ? &stage_a : stage == 'R' ? &stage_r : &stage_b) : nullptr;
     counting = mine != nullptr;
 }
 
@@ -311,7 +337,7 @@ inline void MaybeReport() {
     }
     const double hz = double(__rdtsc() - c.tsc_start) / secs;
     std::printf("%c phases (%.1f s, %llu draws/s): ", c.tag, secs,
-                (unsigned long long)(c.calls[c.tag == 'A' ? ADraw : DrawTotal] / secs));
+                (unsigned long long)(c.calls[c.tag == 'A' ? ADraw : c.tag == 'R' ? RExecute : DrawTotal] / secs));
     for (std::uint32_t i = 0; i < Count; ++i) {
         const double share = c.cycles[i] / hz / secs * 100.0;
         const double us = c.calls[i] ? c.cycles[i] / hz / c.calls[i] * 1e6 : 0.0;
@@ -330,6 +356,19 @@ inline void MaybeReport() {
         for (auto& t : task_stats) {
             if (t.fn && t.calls) {
                 std::printf(" %llx %.0fus/s %llu/s %.2fus |",
+                            (unsigned long long)(reinterpret_cast<std::uintptr_t>(t.fn) -
+                                                 reinterpret_cast<std::uintptr_t>(&__ImageBase)),
+                            t.cycles / hz / secs * 1e6, (unsigned long long)(t.calls / secs), t.cycles / hz / t.calls * 1e6);
+            }
+            t.cycles = t.calls = 0;
+        }
+        std::printf("\n");
+    }
+    if (c.tag == 'R') {
+        std::printf("R cmds (%.1f s):", secs);
+        for (auto& t : cmd_stats) {
+            if (t.fn && t.calls) {
+                std::printf(" %llx %.0fus/s %llu/s %.3fus |",
                             (unsigned long long)(reinterpret_cast<std::uintptr_t>(t.fn) -
                                                  reinterpret_cast<std::uintptr_t>(&__ImageBase)),
                             t.cycles / hz / secs * 1e6, (unsigned long long)(t.calls / secs), t.cycles / hz / t.calls * 1e6);
@@ -362,6 +401,8 @@ enum Event : unsigned { EvVxDraws, EvVxRanges, EvVxSmall, EvStream, EvStreamByte
                         EvUpCopies, EvUpBytes, EvImgCopies, EvEops, EvEopRecWait,
                         EvReDup, EvReStatic, EvReChanged, EvReNew, EvUpReDup, EvUpReStatic, EvUpReChanged,
                         EvUpReNew, EvTexMemo, EvTexFind, EvTexDescMiss, EvTcSwap, EvTcReg, EvTcUnreg,
+                        EvRingReuse, EvRingCopy, EvRingBytes,
+                        EvSpecRecentHit, EvSpecMiss,
                         EvCount };
 inline void Note(Event, unsigned long long = 1) {}
 

@@ -66,6 +66,7 @@ typedef struct {
     uint32_t superframe_remain, frames;
     SidebandGapless gapless_init, gapless;
     uint64_t total_samples;
+    uint64_t chain; /* BB_AJM_CENSUS: identity of the decoder's state (configuration and frames since its reset) */
 } Instance;
 typedef struct { int used, registered[24]; Instance instances[MAX_INSTANCES+1]; } Context;
 typedef struct { int used, context, canceled; } Batch;
@@ -142,8 +143,59 @@ static ABI void *job_inline(void *buffer, const void *data, uint64_t size, const
     return p+c.size;
 }
 
+/* ---- ATRAC9 decode census ----
+ * bbport: BB_AJM_CENSUS=1 counts how often a decoded frame repeats exactly. A frame's key chains the decoder's
+ * configuration, every frame decoded since its last reset (which fix its state) and the frame's bytes (the rest of
+ * its superframe): an equal key decodes to equal samples, so the repeat share is what a cache of decoded frames
+ * would save. Statistics only; racing threads at worst miscount. */
+static int census_on=-1;
+static uint64_t *census_keys;
+static size_t census_frames, census_distinct, census_resets, census_bytes, census_full;
+#define CENSUS_BITS 21
+static uint64_t census_mix(uint64_t h, const unsigned char *p, size_t n) {
+    uint64_t v;
+    for (; n>=8; p+=8, n-=8) { memcpy(&v,p,8); h=(h^v)*UINT64_C(0x9E3779B97F4A7C15); h^=h>>29; }
+    v=0; memcpy(&v,p,n);
+    h=(h^v^((uint64_t)n<<56))*UINT64_C(0xC2B2AE3D27D4EB4F);
+    return h^(h>>32);
+}
+static int census(void) {
+    if (census_on<0) {
+        const char *e=getenv("BB_AJM_CENSUS");
+        census_on=e && e[0]=='1' && (census_keys=calloc((size_t)1<<CENSUS_BITS,sizeof(uint64_t)))!=NULL;
+    }
+    return census_on;
+}
+static void census_reset(Instance *in) {
+    in->chain=census_mix(UINT64_C(0x243F6A8885A308D3),in->config,4);
+    ++census_resets;
+}
+static void census_frame(Instance *in, const unsigned char *input, uint64_t avail) {
+    const uint64_t n=in->superframe_remain<avail ? in->superframe_remain : avail;
+    const uint64_t key=census_mix(in->chain,input,(size_t)n)|1;
+    in->chain=key;
+    ++census_frames; census_bytes+=n;
+    const size_t mask=((size_t)1<<CENSUS_BITS)-1;
+    if (census_distinct<mask/2) {
+        for (size_t i=(size_t)(key>>17)&mask;;i=(i+1)&mask) {
+            if (census_keys[i]==key) break;
+            if (!census_keys[i]) { census_keys[i]=key; ++census_distinct; break; }
+        }
+    } else {
+        ++census_full;
+    }
+    if (!(census_frames&0x3fff)) {
+        struct timespec ts; timespec_get(&ts,TIME_UTC);
+        printf("ATRAC9 census: t=%.1f s frames %zu, distinct %zu (repeat %.1f%%), resets %zu, %.0f bytes/frame%s\n",
+               (double)ts.tv_sec+ts.tv_nsec*1e-9,census_frames,census_distinct,
+               100.0*(double)(census_frames-census_distinct)/(double)census_frames,census_resets,
+               (double)census_bytes/(double)census_frames,census_full ? ", table full" : "");
+    }
+}
+
 /* ---- ATRAC9 decoding ---- */
 static void at9_reset(Instance *in) {
+    if (census()) census_reset(in);
     if (in->handle) Atrac9ReleaseHandle(in->handle);
     in->handle=Atrac9GetHandle();
     in->initialized = Atrac9InitDecoder(in->handle,in->config)==0;
@@ -188,6 +240,7 @@ static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *i
     int channels=in->info.channels, frame=in->info.frameSamples, used=0;
     int16_t pcm[256*8];
     if (frame*channels>(int)(sizeof(pcm)/sizeof(*pcm))) return RESULT_CODEC_ERROR|RESULT_FATAL;
+    if (census()) census_frame(in,*input,*input_size);
     int e=Atrac9Decode(in->handle,*input,pcm,&used);
     if (e) { *internal=e; return RESULT_CODEC_ERROR|RESULT_FATAL; }
     *input+=used; *input_size-=(uint64_t)used; in->superframe_remain-=(uint32_t)used;
@@ -245,6 +298,7 @@ static uint32_t at9_frame(Instance *in, const unsigned char **input, uint64_t *i
     } else if (gapless_end(in)) {
         /* Drain the rest of the superframe so the next stream starts aligned. */
         while (in->frames%(uint32_t)in->info.framesInSuperframe && *input_size) {
+            if (census()) census_frame(in,*input,*input_size);
             if (Atrac9Decode(in->handle,*input,pcm,&used)) break;
             *input+=used; *input_size-=(uint64_t)used; in->superframe_remain-=(uint32_t)used; ++in->frames;
         }

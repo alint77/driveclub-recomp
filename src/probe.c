@@ -1668,6 +1668,13 @@ int main(int argc, char **argv) {
     runtime_diag_start();
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
+    /* bbport: where the game's code is, for profilers and crash reports (guest+offset). */
+    printf("Runtime: guest image at %p, %llu bytes; code:", image, (unsigned long long)size);
+    for (uint64_t s = 0; s < ns; ++s)
+        if (segments[s].flags & 1)
+            printf(" +0x%llx..+0x%llx", (unsigned long long)segments[s].address,
+                   (unsigned long long)(segments[s].address + segments[s].size));
+    printf("\n");
     if (!cpu_only) {
         char title[128]="Bloodborne", serial[16]="UNKNOWN", sfo[4096];
         uint32_t attributes=0;

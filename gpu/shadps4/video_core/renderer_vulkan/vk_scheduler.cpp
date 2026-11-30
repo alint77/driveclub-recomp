@@ -360,12 +360,14 @@ void Scheduler::SyncRecording() {
 
 void Scheduler::RecorderThread(std::stop_token stoken) {
     Common::SetCurrentThreadName("bb:VkRecorder");
+    BbPhase::MarkThread('R'); // BB_B_PHASES (profiling builds)
     BbThreads::MakeImportant();
     BbThreads::ReserveCoreForCurrentThread(BbThreads::kRecorderThread);
     static const auto spin_time =
         std::chrono::microseconds(BbThreads::Available() >= 12 ? 200 : 20);
     std::unique_ptr<RecordChunk> chunk;
     while (true) {
+        BbPhase::Scope phase_idle{BbPhase::RIdle};
         if (!chunk) {
             // Only spin and read the clock when no chunk is already queued.
             if (queued_chunks.load(std::memory_order_acquire) == 0) {
@@ -395,10 +397,13 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
         // current_cmdbuf changes on this thread (a submission FlushAsync queued begins the next
         // buffer mid-chunk: Execute reads it for each command), or elsewhere only after
         // SyncRecording(), which waits for this thread.
+        phase_idle.Stop();
         {
             BB_NVTX_SCOPE(BbNvtx::RecExecute, chunk->Size());
+            BbPhase::Scope phase_execute{BbPhase::RExecute};
             chunk->Execute(current_cmdbuf);
         }
+        BbPhase::MaybeReport();
         {
             std::scoped_lock lk{recorder_mutex};
             free_chunks.push_back(std::move(chunk));
