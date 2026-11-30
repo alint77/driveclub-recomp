@@ -551,6 +551,7 @@ private:
         VideoCore::TextureCache::ImageDesc desc;
         // Memoized FindImage for bindings without mip overrides (TextureBindingMemo).
         u64 found_generation = ~0ULL;
+        VAddr found_begin = 0, found_end = 0; ///< the T#'s and the found image's guest memory (RegistryChangedIn)
         VideoCore::ImageId found_id{};
         VideoCore::TextureCache::ImageDesc found_desc;
         u64 pinned = 0; ///< bind_epoch of the BindTextures call referencing found_desc

@@ -975,6 +975,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
 void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_prepared,
                           bool is_indexed, u32 index_offset, const AmdGpu::ComputeProgram* cs,
                           const IndirectDraw* indirect) {
+    BbPhase::Scope phase_postdraw{BbPhase::APostDraw}; // BB_B_PHASES (profiling builds), stage A
+    BbPhase::Seq pdseq;
+    pdseq.Next(BbPhase::APdPrep);
     auto& dirty = liverpool->pipe_dirty;
     if (!pipe_synced) {
         // Stage B has not run yet: its register copy starts as this one.
@@ -1031,6 +1034,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
             }
         }
     }
+    pdseq.Next(BbPhase::APdRing);
     u32 num_stages = 0;
     u32 size = sizeof(DrawPacket) + AlignPacket(num_blocks * sizeof(u16)) +
                num_blocks * AmdGpu::RegDirty::BlockWords * sizeof(u32);
@@ -1057,6 +1061,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
     if (indirect) {
         size += AlignPacket(sizeof(IndirectDraw));
     }
+    pdseq.Next(BbPhase::APdPack);
     const u32 interval = VerifyInterval();
     const bool verify = interval && (draw_pipe->packets % interval) == 0;
     if (verify) {
@@ -1127,6 +1132,7 @@ void Rasterizer::PostDraw(const Pipeline* pipeline, const PreparedDraw* used_pre
         std::memcpy(out, &liverpool->regs, sizeof(AmdGpu::Regs));
         out += sizeof(AmdGpu::Regs);
     }
+    pdseq.Next(BbPhase::APdPost);
     dirty.Clear();
     // bbport: copies stage A queued for work recorded before this hand-off: stage B may submit it.
     BbCopy::FlushBatch();
@@ -1216,6 +1222,14 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         BB_NVTX_SCOPE(BbNvtx::BTask, size);
         BbPhase::Scope phase_task{BbPhase::Task};
         const auto& task = *reinterpret_cast<const TaskPacket*>(data);
+#if BB_NVTX
+        if (BbPhase::counting) { // BB_B_PHASES: the time of each task function
+            const u64 t0 = __rdtsc();
+            task.task(self, data + sizeof(TaskPacket));
+            BbPhase::NoteTask(reinterpret_cast<const void*>(task.task), __rdtsc() - t0);
+            return;
+        }
+#endif
         task.task(self, data + sizeof(TaskPacket));
         return;
     }
@@ -1336,6 +1350,7 @@ void Rasterizer::RunDrawPacket(void* context, const u8* data, u32 size) {
         self.FilterDraw();
     } else if (cs) {
         BbPhase::Scope phase_dispatch{BbPhase::Dispatch};
+        BbPhase::DispatchMark phase_dispatching;  // binding steps count as the dispatch's own
         stage_cs = cs;
         const auto* pipeline = static_cast<const ComputePipeline*>(packet.pipeline);
         if (indirect) {
@@ -1524,6 +1539,9 @@ static bool SkipMirrorDraw(const AmdGpu::Regs& regs) {
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
     RENDERER_TRACE;
     BB_NVTX_SCOPE(BbNvtx::ADraw);
+    BbPhase::Scope phase_adraw{BbPhase::ADraw}; // BB_B_PHASES (profiling builds), stage A
+    BbPhase::Seq adseq;
+    adseq.Next(BbPhase::ADrawFilter);
     if constexpr (BB_DIAGNOSTICS) BbStats::draws.fetch_add(1, std::memory_order_relaxed);
     if (SkipMirrorDraw(Regs())) {
         // A draw that reads the mirror scene's own pictures keeps the simulation behind them in step (rain on the
@@ -1547,6 +1565,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     const bool pipelined = UseDrawPipe();
     if (pipelined && !FilterDrawPasses() &&
         !BbToggle::Disabled(BbToggle::PipelinedMemoryWrites)) {
+        adseq.End();
         PostDraw(nullptr, nullptr, false, 0);
         return;
     }
@@ -1564,8 +1583,10 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     const PreparedDraw* used_prepared;
     {
         BbStats::PhaseTimer lookup_timer{BbStats::phase_ns[1]};
+        adseq.Next(BbPhase::ADrawPipeline);
         pipeline = pipeline_cache.GetGraphicsPipeline({}, prepared);
         used_prepared = pipeline_cache.UsedPrepared();
+        adseq.End();
     }
     if (prepared) {
         draw_prep->Count(pipeline != nullptr && used_prepared == prepared);
@@ -1717,15 +1738,20 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared);
         if (is_indexed) {
+            BbPhase::Scope phase_idx{BbPhase::IdxResolve};
             ResolveIndexBuffer(index_offset);
         }
     }
-    EmitVertexBuffers();
-    if (is_indexed) {
-        EmitIndexBuffer();
+    {
+        BbPhase::Scope phase_emit{BbPhase::VxEmit};
+        EmitVertexBuffers();
+        if (is_indexed) {
+            EmitIndexBuffer();
+        }
     }
 
     if (needs_barrier) {
+        BbPhase::Scope phase_barrier{BbPhase::VxBarrier};
         runtime.FlushBarriers();
     }
 
@@ -2318,6 +2344,9 @@ void Rasterizer::DispatchDirect() {
 }
 
 void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
+    // BB_B_PHASES (profiling builds): the steps of a recorded dispatch, in cycles.
+    BbPhase::Seq cseq;
+    cseq.Next(BbPhase::CsPre);
     buffer_cache.ApplyQueuedStores();
     fg_in_display = false;
     FrameCapture::Poll();
@@ -2404,6 +2433,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     }
 
+    cseq.Next(BbPhase::CsBindTotal);
     if (!BindResources(pipeline)) {
         return;
     }
@@ -2414,6 +2444,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         return;
     }
 
+    cseq.Next(BbPhase::CsTaaCheck);
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
@@ -2540,12 +2571,14 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     }
 
+    cseq.Next(BbPhase::CsPipelineBind);
     scheduler.EndRendering();
     if (!skip_game_taa) {
         mark();
         pipeline->BindResources(
             std::span<vk::WriteDescriptorSet>{set_writes.data(), set_write_index}, push_data);
 
+        cseq.Next(BbPhase::CsEmit);
         const vk::Pipeline handle = pipeline->Handle();
         const u32 dim_x = cs_program.dim_x, dim_y = cs_program.dim_y, dim_z = cs_program.dim_z;
         const vk::Buffer crumb_handle = BB_DIAGNOSTICS && BbRecent::crumb ? crumb_buffer->Handle() : vk::Buffer{};
@@ -2564,6 +2597,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         DebugState.IncDispatch();
     }
 
+    cseq.Next(BbPhase::CsPost);
     if (matched_taa) {
         drive_aa->OnTaa(bound_images[0], fg_depth, bound_images[taa_out], bound_images[1],
                         taa_dc_ok ? &taa_dc_inputs : nullptr);
@@ -3012,6 +3046,7 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
                                       const PreparedDraw* prepared) {
     const auto& regs = Regs();
     auto& v = vertex_binds;
+    BbPhase::Scope phase_inputs{BbPhase::VxInputs};  // stopped before the buffer lookups
     v.num_buffers = 0;
     v.host_buffers.clear();
     v.host_offsets.clear();
@@ -3073,6 +3108,8 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
         }
     };
 
+    phase_inputs.Stop();
+    BbPhase::Scope phase_obtain{BbPhase::VxObtain};
     // Build list of ranges covering the requested buffers
     VertexInputs<BufferRange> ranges{};
     VertexInputs<BufferRange> ranges_merged{};
@@ -3105,12 +3142,27 @@ void Rasterizer::ResolveVertexBuffers(const GraphicsPipeline* pipeline,
     }
 
     // Map buffers for merged ranges
-    for (auto& range : ranges_merged) {
-        const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
-        std::tie(range.buffer, range.offset) =
-            buffer_cache.ObtainBuffer(range.base_address, size, false);
-        needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
+    {
+        BbPhase::Scope phase_buffer{BbPhase::VxBuffer};
+        for (auto& range : ranges_merged) {
+            const u64 size = memory->ClampRangeSize(range.base_address, range.GetSize());
+            std::tie(range.buffer, range.offset) =
+                buffer_cache.ObtainBuffer(range.base_address, size, false);
+            needs_barrier |= runtime.IsBufferAccessed(range.buffer, range.offset, size);
+        }
     }
+#if BB_NVTX
+    // BB_B_PHASES: vertex ranges per draw, and how many take the small-buffer (stream copy) path.
+    if (BbPhase::counting) {
+        u32 small = 0;
+        for (const auto& range : ranges_merged) {
+            small += range.GetSize() <= 16_KB;
+        }
+        BbPhase::Note(BbPhase::EvVxDraws);
+        BbPhase::Note(BbPhase::EvVxRanges, ranges_merged.size());
+        BbPhase::Note(BbPhase::EvVxSmall, small);
+    }
+#endif
 
     // Bind vertex buffers
     auto& host_buffers = v.host_buffers;
@@ -3643,6 +3695,7 @@ Rasterizer::ImageDescCacheEntry& Rasterizer::CachedImageDescEntry(const AmdGpu::
     auto& entry = *slot;
     if (entry.flags != flags || entry.sharp != key ||
         BbToggle::Disabled(BbToggle::ImageDescCache)) {
+        BbPhase::Note(BbPhase::EvTexDescMiss);
         entry.desc = VideoCore::TextureCache::ImageDesc{sharp, res};
         entry.sharp = key;
         entry.flags = flags;
@@ -3781,6 +3834,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
     // sampled by UV.
     const bool drive_redirect = !on_helper && drive_aa->Upscaling();
 
+    BbPhase::Seq rseq; // BB_B_PHASES (profiling builds)
+    rseq.Next(BbPhase::TrFind);
     for (u32 image_index = 0; image_index < stage.images.size(); ++image_index) {
         const auto& image_desc = stage.images[image_index];
         const auto tsharp =
@@ -3853,9 +3908,46 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         for (auto i = 0; i < num_bindings; i++) {
             // bbport: a plain binding (no mip override) of the same T# resolves to the same image
             // while no image was registered or unregistered.
+            // BB_TEX_REVALIDATE=1 (opt-in): ... or while no registry change since then touched the memory of the T#
+            // or of the image it found (TextureCache::RegistryChangedIn). DriveClub switches ~7 images a frame between
+            // their depth and color forms, and each switch reset every memoized binding: ~270 full FindImage calls a
+            // frame, half of the lookups. On: 97% fewer FindImage calls, 0 of 389k revalidations resolved
+            // differently (BB_TEX_REVALIDATE_VERIFY), stage B -0.22 ms a frame; FPS inconclusive over 5 rounds
+            // (62.9 vs 63.5, two runs with a hitch), so off by default.
+            static const bool tex_revalidate = [] {
+                const char* env = std::getenv("BB_TEX_REVALIDATE");
+                return env && env[0] == '1';
+            }();
+            const u64 registry_now = texture_cache.RegistryGeneration();
+            if (tex_revalidate && mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
+                desc_entry.found_generation != registry_now && desc_entry.found_generation != ~0ULL &&
+                desc_entry.found_id &&
+                !texture_cache.RegistryChangedIn(desc_entry.found_generation, desc_entry.found_begin,
+                                                 desc_entry.found_end)) {
+#if BB_NVTX
+                // Profiling builds: BB_TEX_REVALIDATE_VERIFY=1 runs the lookup anyway and counts disagreements.
+                static const bool verify = std::getenv("BB_TEX_REVALIDATE_VERIFY") != nullptr;
+                if (verify) {
+                    static u64 checks = 0, mismatches = 0;
+                    auto check_desc = desc_entry.desc;
+                    const VideoCore::ImageId again = texture_cache.FindImage(check_desc);
+                    ++checks;
+                    mismatches += again != desc_entry.found_id;
+                    if ((checks & 4095) == 0) {
+                        std::printf("Texture binding revalidation check: %llu checked, %llu resolved differently\n",
+                                    (unsigned long long)checks, (unsigned long long)mismatches);
+                        std::fflush(stdout);
+                    }
+                }
+#endif
+                if (texture_cache.RegistryGeneration() == registry_now) {
+                    desc_entry.found_generation = registry_now;
+                }
+            }
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
                 desc_entry.found_generation == texture_cache.RegistryGeneration() &&
                 !BbToggle::Disabled(BbToggle::TextureBindingMemo)) {
+                BbPhase::Note(BbPhase::EvTexMemo);
                 desc_entry.pinned = bind_epoch;
                 auto& [image_id, _] =
                     image_bindings.emplace_back(desc_entry.found_id, &desc_entry.found_desc);
@@ -3890,6 +3982,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
 
             const u64 generation = texture_cache.RegistryGeneration();
+            BbPhase::Note(BbPhase::EvTexFind);
             image_id = texture_cache.FindImage(desc);
             if (mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
                 generation == texture_cache.RegistryGeneration() &&
@@ -3898,6 +3991,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 desc_entry.found_id = image_id;
                 desc_entry.found_desc = desc;
                 desc_entry.view_memo = {};
+                if (image_id) {
+                    const auto& found = texture_cache.GetImage(image_id).info;
+                    desc_entry.found_begin = std::min(desc.info.guest_address, found.guest_address);
+                    desc_entry.found_end = std::max(desc.info.guest_address + desc.info.guest_size,
+                                                    found.guest_address + found.guest_size);
+                }
             }
             auto* image = &texture_cache.GetImage(image_id);
             if (auto depth_image_id = texture_cache.GetAssociatedDepth(*image)) {
@@ -4090,6 +4189,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
         }
     }
 
+    rseq.End();
     // Second pass to re-bind images that were updated after binding
     for (u32 binding_index = 0; binding_index < image_bindings.size(); ++binding_index) {
         auto& [image_id, desc_ptr] = image_bindings[binding_index];
@@ -4117,8 +4217,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                 audit->Add(image.info.guest_address, image.info.guest_size);
             }
 #endif
+            BbPhase::Scope phase_view{BbPhase::TrView};
             auto& image_view = texture_cache.FindTexture(
                 image_id, desc, memo_entry ? &memo_entry->view_memo : nullptr, !on_helper);
+            phase_view.Stop();
             const auto binding = image.binding;
 
             // Upscaling: the draw scaling the game's picture into the display buffer gets it
@@ -4169,6 +4271,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             // The image is either bound as storage in a separate descriptor or bound as render
             // target in feedback loop. Depth images are excluded because they can't be bound as
             // storage and feedback loop doesn't make sense for them
+            BbPhase::Scope phase_transit{BbPhase::TrTransit};
             if ((binding.force_general || binding.is_target) && !image.info.props.is_depth) {
                 const auto use = std::ranges::find(general_uses, image_id, &GeneralUse::id);
                 if (instance.IsAttachmentFeedbackLoopLayoutSupported() && image.binding.is_target) {
@@ -4224,6 +4327,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         vk::AccessFlagBits2::eShaderRead, desc.view_info.range);
                 }
             }
+            phase_transit.Stop();
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
             if (FrameCapture::Active()) {
@@ -4322,6 +4426,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
 
 void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
                               Shader::Backend::Bindings& binding, u32& write_index, u32 sampler0) {
+    BbPhase::Scope phase_samplers{BbPhase::Samplers}; // BB_B_PHASES (profiling builds)
     for (u32 sampler_index = 0; sampler_index < stage.samplers.size(); ++sampler_index) {
         const auto& sampler = stage.samplers[sampler_index];
         auto ssharp =
@@ -4394,6 +4499,8 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
             return false;
         }
     }
+    BbPhase::Seq tseq;  // BB_B_PHASES (profiling builds): hash and key, validation, emit
+    tseq.Next(BbPhase::TsHash);
     std::array<u64, TextureSet::MaxImages> local_hashes;
     const u64* image_hashes = prepared ? prepared->image_hashes : local_hashes.data();
     if (!prepared) {
@@ -4465,6 +4572,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         return false;
     }
     // Every image still has the backing its view belongs to and needs no refresh.
+    tseq.Next(BbPhase::TsValidate);
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];
         if (!entry.id) {
@@ -4530,6 +4638,7 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
 #endif
     }
     ++texture_set_hits;
+    tseq.Next(BbPhase::TsEmit);
     slot = nullptr;
     for (u32 i = 0; i < count; ++i) {
         const auto& entry = set.entries[i];

@@ -5,6 +5,7 @@
 #include "bbport_frame_info.h"
 #include "bbport_cpu.h"
 #include "bbport_nvtx.h"
+#include "bbport_phase.h"
 #include <thread>
 #include <algorithm>
 #include <cstdio>
@@ -246,7 +247,10 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
         signal();
         return;
     }
+    BbPhase::Seq sseq; // BB_B_PHASES (profiling builds)
+    sseq.Next(BbPhase::SigFlush);
     BbCopy::FlushBatch();
+    sseq.Next(BbPhase::SigRecord);
     deferred_signals_issued.fetch_add(1, std::memory_order_relaxed);
     Record([signal = std::move(signal), done = deferred_signals_done](vk::CommandBuffer) mutable {
         BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
@@ -254,6 +258,7 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
             done->fetch_add(1, std::memory_order_release);
         });
     });
+    sseq.Next(BbPhase::SigKick);
     KickRecording(true);
 }
 
@@ -277,7 +282,14 @@ void Scheduler::WaitHostCopies(u32 site) {
     // Profiling: payload = caller (0 submission, 1 WriteData, 2 end of shader, 3 compute ReleaseMem, 4 end of
     // pipe, 5 compute WriteData/ReleaseMem in the compute ring, 6 SignalAfterHostCopies without deferral).
     BB_NVTX_SCOPE(BbNvtx::SubmitHostCopies, site);
+    if (site == 4) {
+        BbPhase::Note(BbPhase::EvEops);
+    }
+    BbPhase::Scope phase_rec{BbPhase::HcRecorder};
     if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
+        if (site == 4) {
+            BbPhase::Note(BbPhase::EvEopRecWait);
+        }
         BB_NVTX_SCOPE(BbNvtx::HostCopiesRecorder);
         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
         if constexpr (BB_DIAGNOSTICS) BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
@@ -286,6 +298,8 @@ void Scheduler::WaitHostCopies(u32 site) {
             std::this_thread::yield();
         }
     }
+    phase_rec.Stop();
+    BbPhase::Scope phase_pool{BbPhase::HcPool};
     BbStats::WaitTimer timer{BbStats::copy_threads_wait_ns};
     const BbNvtx::Scope pool_range{BB_NVTX && BbCopy::Busy() ? BbNvtx::HostCopiesPool : BbNvtx::Count};
     BbCopy::WaitAsync();
@@ -324,6 +338,7 @@ void Scheduler::KickRecording(bool force) {
     full_chunks.clear();
     // A busy recorder picks the new chunks up by itself: waking it is a syscall per draw.
     if (wake) {
+        BbPhase::Scope phase_wake{BbPhase::SigWake}; // counts every wake from stage B, not only signals
         recorder_cv.notify_one();
     }
 }

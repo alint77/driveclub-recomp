@@ -15,6 +15,7 @@
 #include "bbport_toggles.h"
 #include "bbport_texture_audit.h"
 #include "bbport_frametrace.h"
+#include "bbport_phase.h"
 #include "common/assert.h"
 #include "common/debug.h"
 #include "common/div_ceil.h"
@@ -549,7 +550,8 @@ void TextureCache::SwapDepthForm(ImageId image_id, const ImageInfo& new_info) {
     image.flags &= ~ImageFlagBits::Dirty;
     depth_twins[image_id.index] = twin_id;
     // Lookups memoized on the registry (bindings, targets, views) must not reuse the old form.
-    ++registry_generation;
+    BbPhase::Note(BbPhase::EvTcSwap);
+    NoteRegistryChange(image.info);
     // The swap is only allowed for equal guest ranges.
     NoteMemoPageChange(image.info);
 }
@@ -1293,7 +1295,8 @@ void TextureCache::RegisterImage(ImageId image_id) {
         ChurnNote(true, image.info, __builtin_return_address(0), __builtin_return_address(1));
     }
 #endif
-    ++registry_generation;
+    NoteRegistryChange(image.info);
+    BbPhase::Note(BbPhase::EvTcReg);
     NoteMembershipChange(image.info);
     total_used_memory += Common::AlignUp(image.info.guest_size, 1024);
     {
@@ -1324,7 +1327,8 @@ void TextureCache::UnregisterImage(ImageId image_id) {
         ChurnNote(false, image.info, __builtin_return_address(0), __builtin_return_address(1));
     }
 #endif
-    ++registry_generation;
+    NoteRegistryChange(image.info);
+    BbPhase::Note(BbPhase::EvTcUnreg);
     NoteMembershipChange(image.info);
     lru_cache.Free(image.lru_id);
     total_used_memory -= Common::AlignUp(image.info.guest_size, 1024);

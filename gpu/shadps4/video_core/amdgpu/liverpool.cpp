@@ -13,6 +13,7 @@
 #include "bbport_toggles.h"
 #include "bbport_frametrace.h"
 #include "bbport_nvtx.h"
+#include "bbport_phase.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
 
@@ -246,6 +247,10 @@ Liverpool::~Liverpool() {
 }
 
 void Liverpool::ProcessCommands() {
+    if (!num_commands) {
+        return;
+    }
+    BbPhase::Scope phase_commands{BbPhase::ACommands}; // BB_B_PHASES (profiling builds), stage A
     // Process incoming commands with high priority
     while (num_commands) {
         // bbport: commands touch the caches and record: stage B must be idle. Drained per command: one checked
@@ -281,9 +286,11 @@ void Liverpool::Process(std::stop_token stoken) {
 #if defined(__linux__) || defined(_WIN32)
     gpu_tid = gettid();
 #endif
+    BbPhase::MarkThread('A'); // BB_B_PHASES (profiling builds): "A phases"
 
     while (!stoken.stop_requested()) {
         {
+            BbPhase::Scope phase_idle{BbPhase::AIdle};
             const auto idle_start = BB_DIAGNOSTICS ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             BB_NVTX_SCOPE(BbNvtx::AWaitGuest);
             std::unique_lock lk{submit_mutex};
@@ -321,8 +328,10 @@ void Liverpool::Process(std::stop_token stoken) {
             {
                 // Runs the submission until it ends or yields (payload: queue).
                 BB_NVTX_SCOPE(BbNvtx::ASubmission, static_cast<u64>(curr_qid));
+                BbPhase::Scope phase_submission{BbPhase::ASubmission};
                 task.resume();
             }
+            BbPhase::MaybeReport();
 
             if (task.done()) {
                 task.destroy();
@@ -336,6 +345,7 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
 
+        BbPhase::Scope phase_submit_end{BbPhase::ASubmitEnd};
         if (submit_done) {
             BB_NVTX_SCOPE(BbNvtx::ASubmitDone);
             VideoCore::EndCapture();
@@ -430,9 +440,13 @@ void SignalEop(const PM4CmdEventWriteEop& eop) {
 // the draw recording thread when the draw pipeline is in use).
 void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto eop = *reinterpret_cast<const PM4CmdEventWriteEop*>(data);
+    BbPhase::Seq eseq; // BB_B_PHASES (profiling builds)
+    eseq.Next(BbPhase::EopDownloads);
     rasterizer.ProcessDownloadImages();
+    eseq.Next(BbPhase::EopExact);
     VideoCore::ExposureExactAtEop(rasterizer, reinterpret_cast<VAddr>(eop.Address<u32>()), eop.DataDWord(),
                                   eop.data_sel == DataSelect::Data32Low || eop.data_sel == DataSelect::Data64);
+    eseq.Next(BbPhase::EopSignal);
     // Guest memory copies on the copy threads precede the fence the guest sees.
     // BB_ASYNC_FENCES=1 writes it once they are done instead of waiting for them; measured
     // slower (79 vs 83 FPS): the guest waits on these fences, and later fences stall it more
@@ -529,6 +543,9 @@ bool ComputeInOrder() {
 }
 
 void SignalFlip(Vulkan::Rasterizer& rasterizer, const u8*) {
+#if BB_NVTX
+    ++BbPhase::frame; // BB_STREAM_REUSE: frame boundaries on stage B
+#endif
     rasterizer.WaitDeferredSignals();
     Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
 }
@@ -1014,14 +1031,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             last_opcode = static_cast<u32>(opcode);
             last_at = (reinterpret_cast<uintptr_t>(header) - base_addr) / sizeof(u32);
             BbStats::PhaseTimer opcode_timer{BbStats::opcode_ns[static_cast<u32>(opcode) & 255]};
+            BbPhase::Scope phase_packet{BbPhase::APacket}; // BB_B_PHASES (profiling builds), stage A
+            BbPhase::Seq aseq;
+            aseq.Next(BbPhase::ARegs);
             ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty, hash_registers);
+            aseq.End();
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
             if (rasterizer && !PipelinedOpcode(opcode) &&
                 !(opcode == PM4ItOpcode::DmaData &&
                   reinterpret_cast<const PM4DmaData*>(header)->dst_addr_lo == 0x3022C)) {
+                aseq.Next(BbPhase::ADrain);
                 rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                 // They may write guest memory: not before fences deferred earlier.
                 rasterizer->WaitDeferredSignals();
+                aseq.End();
             }
             switch (opcode) {
             case PM4ItOpcode::Nop: {
@@ -1642,6 +1665,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     size_t acb_size = acb.size_bytes();
     while (!acb.empty()) {
         ProcessCommands();
+        BbPhase::Scope phase_cs_packet{BbPhase::ACsPacket}; // BB_B_PHASES (profiling builds), stage A
         if (rasterizer) {
             // bbport: compute work uses the caches, so the recording thread must be idle first. Padding, Nop and
             // register writes do no work: no drain for them (~6000 compute drains/s in races, most before

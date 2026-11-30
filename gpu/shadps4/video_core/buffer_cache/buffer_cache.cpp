@@ -19,6 +19,7 @@
 #include "bbport_copy.h"
 #include "bbport_toggles.h"
 #include "bbport_frametrace.h"
+#include "bbport_phase.h"
 #include "bbport_shared_log.h"
 extern "C" int runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size);
 extern "C" int runtime_memory_write_backing(uintptr_t address, const void* data, uint64_t size);
@@ -1293,17 +1294,74 @@ bool BufferCache::IsHostWrittenBuffer(const Buffer* buffer) const noexcept {
     return buffer == &stream_buffer;
 }
 
+#if BB_NVTX
+// BB_STREAM_REUSE=1 (with BB_B_PHASES, stage B): classifies each stream copy's bytes by its content (CRC32-C of the
+// source, read once more here) against the last copy of the same address and size: how much a persistent copy
+// could skip. Costs ~0.3 ms a frame while on.
+static void NoteStreamReuse(VAddr addr, u32 size, u32 kind = 0) { // kind 1: arena uploads
+    static const bool on = [] {
+        const char* env = std::getenv("BB_STREAM_REUSE");
+        return env && env[0] == '1';
+    }();
+    if (!on) {
+        return;
+    }
+    struct Seen {
+        u64 hash;
+        u64 frame;
+    };
+    static std::unordered_map<u64, Seen> seen_by_kind[2];
+    auto& seen = seen_by_kind[kind];
+    const auto ev = [kind](BbPhase::Event e) { return BbPhase::Event(e + kind * 4); };
+    static std::vector<u8> scratch;
+    scratch.resize(std::max<size_t>(scratch.size(), size + 8));
+    std::memset(scratch.data(), 0, size + 8);
+    runtime_memory_read_backing(addr, scratch.data(), size);
+    u64 h = size;
+    for (u32 i = 0; i < size; i += 8) {
+        u64 w;
+        std::memcpy(&w, scratch.data() + i, 8);
+        h = _mm_crc32_u64(h, w);
+    }
+    h = h << 32 | _mm_crc32_u64(~h, addr);
+    const u64 key = addr ^ (u64(size) << 48);
+    auto [it, fresh] = seen.try_emplace(key, Seen{h, BbPhase::frame});
+    if (fresh) {
+        BbPhase::Note(ev(BbPhase::EvReNew), size);
+        return;
+    }
+    if (it->second.hash != h) {
+        BbPhase::Note(ev(BbPhase::EvReChanged), size);
+    } else {
+        BbPhase::Note(ev(it->second.frame == BbPhase::frame ? BbPhase::EvReDup : BbPhase::EvReStatic), size);
+    }
+    it->second = {h, BbPhase::frame};
+}
+#endif
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer) {
     BB_PIPE_CHECK("BufferCache::ObtainBuffer");
+    BbPhase::Seq obseq; // BB_B_PHASES (profiling builds)
+    obseq.Next(BbPhase::ObCe);
     BbStats::CheckCeConflict(device_addr, size, "a buffer binding");
+    obseq.End();
     const bool stats = BufferStatsEnabled();
     if (stats) {
         PrintBufferStats();
         NoteHotUse(device_addr, size);
     }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+    // bbport: BB_STREAM_THRESHOLD (bytes, default 0; 16384 is shadPS4's): the largest range copied into the stream
+    // buffer on every use; larger ones (all with 0) go to the arena, uploaded only when the guest wrote them (page
+    // tracking). DriveClub race: ~4000 such copies a frame (~10 MB), 99.8% of the bytes unchanged since their last
+    // copy (67% copied already in the same frame); every fence ran the pending ones on stage B (BbCopy::WaitAsync,
+    // 1.0 -> 0.3 ms a frame). 2080 Ti, 4K DLSS Performance: 61.4 -> 63.9 FPS (+4%), 1% low and p99 no worse.
+    static const u64 stream_threshold = [] {
+        const char* env = std::getenv("BB_STREAM_THRESHOLD");
+        return env ? std::min<u64>(std::strtoull(env, nullptr, 10), STREAM_THRESHOLD) : u64{0};
+    }();
+    if (!is_written && size <= stream_threshold && !IsRegionGpuModified(device_addr, size)) {
         if (stats) {
             auto& region = Stats().regions[RegionKey(device_addr)];
             ++region.stream_count;
@@ -1314,6 +1372,19 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         if (!stream_buffer.mapped_data.empty() &&
             !BbToggle::Disabled(BbToggle::DeferredStreamCopies)) {
             if (const auto offset = stream_buffer.Reserve(size, instance.UniformMinAlignment())) {
+#if BB_NVTX
+                if (BbPhase::counting) {
+                    BbPhase::Note(BbPhase::EvStream);
+                    BbPhase::Note(BbPhase::EvStreamBytes, size);
+                    if (size <= 2048) {
+                        BbPhase::Note(size <= 256 ? BbPhase::EvStream256 : BbPhase::EvStream2K);
+                    }
+                    if (!IsRegionCpuModified(device_addr, size)) {
+                        BbPhase::Note(BbPhase::EvStreamClean);
+                    }
+                    NoteStreamReuse(device_addr, size);
+                }
+#endif
                 SmallGuestCopy({
                     .run = &RunGuestCopy,
                     .context = this,
@@ -1332,10 +1403,13 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
+    obseq.Next(BbPhase::ObArena);
     const auto* arena = GetArena(first_block, last_block);
     EnsureResident(arena, first_block, last_block);
     const u64 uploaded_before = BbStats::buffer_upload_bytes.load(std::memory_order_relaxed);
+    obseq.Next(BbPhase::ObSync);
     SynchronizeMemory(arena, device_addr, size, is_written, is_texel_buffer);
+    obseq.End();
     if (stats) {
         auto& region = Stats().regions[RegionKey(device_addr)];
         ++region.arena_count;
@@ -1344,6 +1418,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
             BbStats::buffer_upload_bytes.load(std::memory_order_relaxed) - uploaded_before;
     }
     if (is_written) {
+        obseq.Next(BbPhase::ObWritten);
         gpu_modified_ranges.Add(device_addr, size);
         gpu_byte_map.Mark(device_addr, size); // after SynchronizeMemory bumped the window's write sequence
         StampGpuWrite(device_addr, size);
@@ -1371,6 +1446,7 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
                 .extra = reinterpret_cast<u64>(staging.buffer),
             };
             if (staging.size < Chunk) {
+                BbPhase::Note(BbPhase::EvImgCopies);
                 SmallGuestCopy(item);
             } else {
                 BbCopy::AsyncItem(item);
@@ -1680,6 +1756,17 @@ const Buffer* BufferCache::UploadCopies(const Buffer* arena, std::span<vk::Buffe
     if (!BbToggle::Disabled(BbToggle::DeferredUploads) && total_size_bytes < 1_MB) {
         // Small uploads join the calling thread's batch.
         for (auto& copy : copies) {
+            BbPhase::Note(BbPhase::EvUpCopies);
+            BbPhase::Note(BbPhase::EvUpBytes, copy.size);
+#if BB_NVTX
+            if (BbPhase::counting) {
+                for (VAddr at = copy.dstOffset, end = copy.dstOffset + copy.size; at < end;) {
+                    const VAddr next = std::min<VAddr>(Common::AlignDown(at, 4096) + 4096, end);
+                    NoteStreamReuse(at, u32(next - at), 1);
+                    at = next;
+                }
+            }
+#endif
             SmallGuestCopy({
                 .run = &RunGuestCopy,
                 .context = this,

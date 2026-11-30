@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "bbport_frametrace.h"
+#include "bbport_phase.h"
 #include "shader_recompiler/depth_size_fix.h"
 #include <atomic>
 #include <chrono>
@@ -532,6 +533,8 @@ static void DecodeColorFormat(Shader::PsColorBuffer& out, const AmdGpu::ColorBuf
 }
 
 bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
+    BbPhase::Seq plseq; // BB_B_PHASES (profiling builds), stage A
+    plseq.Next(BbPhase::APlKey);
     std::memset(&sel.graphics_key, 0, sizeof(GraphicsPipelineKey));
     const auto& regs = (*sel.regs);
     auto& key = sel.graphics_key;
@@ -657,10 +660,12 @@ bool PipelineCache::RefreshGraphicsKey(PipelineSelection& sel) {
                            !regs.IsClipDisabled() &&
                            regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
 
+    plseq.Next(BbPhase::APlStages);
     // Compile and bind shader stages
     if (!RefreshGraphicsStages(sel)) {
         return false;
     }
+    plseq.Next(BbPhase::APlTail);
     // Native fragment ownership is available after the ordinary first pass.
     // Three-target vehicle parts keep broad producers; other materials retain
     // the pre-integration five-target/selective path.
@@ -949,7 +954,10 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
                                                 SwStage sw_stage,
                                                 const Shader::ShaderParams& params,
                                                 Shader::Backend::Bindings& binding) {
+    BbPhase::Seq gpseq; // BB_B_PHASES (profiling builds), stage A
+    gpseq.Next(BbPhase::APlRuntime);
     auto runtime_info = BuildRuntimeInfo(sel, hw_stage, sw_stage);
+    gpseq.Next(BbPhase::APlFlat);
     if (sel.worker) {
         // bbport: draw-preparation worker: look up only, with the worker's own Info copy.
         auto& worker = *sel.worker;
@@ -1017,6 +1025,7 @@ PipelineCache::Result PipelineCache::GetProgram(PipelineSelection& sel, HwStage 
     info.pgm_base = params.Base(); // Needs to be actualized for inline cbuffer address fixup
     info.user_data = params.user_data;
     info.RefreshFlatBuf();
+    gpseq.Next(BbPhase::APlMemo);
 
     // BB_SPEC_MEMO: 0 disables the memo, 1 builds keys, 2 also checks the selected specialization.
     // Mode 3 (default) compares inputs directly. Diagnostics mode 4 verifies the comparison and variant.

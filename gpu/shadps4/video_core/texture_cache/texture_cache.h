@@ -141,6 +141,31 @@ public:
         return false;
     }
 
+    /// bbport: whether a registry change (an image registered, unregistered or switched between its depth and color
+    /// forms) after registry generation `since` overlaps [begin, end), or more changed than the log keeps (then
+    /// true). Lets a lookup memoized on RegistryGeneration survive the changes elsewhere.
+    [[nodiscard]] bool RegistryChangedIn(u64 since, VAddr begin, VAddr end) const noexcept {
+        const u64 now = registry_generation.load(std::memory_order_acquire);
+        if (now - since > RegistryLogSize - 16) {
+            return true;
+        }
+        for (u64 g = since + 1; g <= now; ++g) {
+            const auto& change = registry_log[g % RegistryLogSize];
+            if (change.generation.load(std::memory_order_acquire) != g) {
+                return true; // not written yet, or already overwritten
+            }
+            const VAddr lo = change.begin.load(std::memory_order_relaxed);
+            const VAddr hi = change.end.load(std::memory_order_relaxed);
+            if (change.generation.load(std::memory_order_acquire) != g) {
+                return true;
+            }
+            if (lo < end && begin < hi) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// bbport: FindImage's access tick for an image found by a memoized lookup. The LRU touch
     /// FindImage also does happens in UpdateImage (FindTexture), which every binding reaches.
     void MarkFound(ImageId image_id) {
@@ -470,6 +495,18 @@ private:
     void NoteMembershipChange(const ImageInfo& info) {
         const u64 generation = membership_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
         auto& change = membership_log[generation % MembershipLogSize];
+        change.generation.store(0, std::memory_order_release); // invalid while rewritten
+        change.begin.store(info.guest_address, std::memory_order_relaxed);
+        change.end.store(info.guest_address + info.guest_size, std::memory_order_relaxed);
+        change.generation.store(generation, std::memory_order_release);
+    }
+    /// bbport: the guest ranges of the last registry changes (registrations, unregistrations and depth/color form
+    /// swaps), by registry generation (RegistryChangedIn). DriveClub swaps ~7 images a frame.
+    static constexpr u64 RegistryLogSize = 256;
+    std::array<MembershipChange, RegistryLogSize> registry_log{};
+    void NoteRegistryChange(const ImageInfo& info) {
+        const u64 generation = registry_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        auto& change = registry_log[generation % RegistryLogSize];
         change.generation.store(0, std::memory_order_release); // invalid while rewritten
         change.begin.store(info.guest_address, std::memory_order_relaxed);
         change.end.store(info.guest_address + info.guest_size, std::memory_order_relaxed);

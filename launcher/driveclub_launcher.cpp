@@ -1447,7 +1447,8 @@ void BuildModel() {
   g_fgpace = seg(L"Frame generation pacing",
                  L"How the generated frames are spaced in time. Standard spaces them from when the game's frame reaches the presenter. GPU timing (experimental) spaces them from when the graphics card finished the frame, which can feel smoother when the frame rate varies. Press Ctrl+F8 in the game to switch between them and compare.",
                  {L"Standard", L"GPU timing (experimental)"}, {"@fgpace", ""}, 0);
-  g_fgen = g_fgpace = -1;  // frame generation is not offered in this release: the rows are made, but not shown
+  // bbport (local): the upstream release hides these two rows (g_fgen = g_fgpace = -1). Shown here so FSR 3.1
+  // frame generation can be chosen from the menu; DLSS entries still need an RTX 40/50 and say so in the log.
   g_neural = toggle(L"Neural rendering (experimental)",
                     L"NVIDIA's neural rendering model touches up the picture after upscaling (style, tone and detail). Only for GeForce RTX cards, and it needs NVIDIA's own nvngx_dlssnr.dll in the game's runtime folder, which is not included and which you must be licensed to use. This row appears only when that file is there. It costs frame rate.",
                     "@neural", false);
@@ -3626,6 +3627,41 @@ void SetLockHorizonEnvironment() {
 }
 
 // Starts the game. With `process` the caller gets the game's process handle (and closes it).
+// bbport (local): NGX only loads runtime\nvngx_dlss.dll, and no single DLSS version has every model fast:
+// 310.3 still runs the CNN model (preset E, the fast one on RTX 20/30) but predates the DLSS 4.5 Transformer
+// models L and M, which it silently replaces with its default; 310.9 has L and M. The versions sit beside it as
+// nvngx_dlss.<version>.dll and the one the chosen model needs is copied over nvngx_dlss.dll before each start.
+// Auto and E keep 310.3 (the setup before this change); K, L and M use 310.9. Missing files: nothing is touched.
+static bool SameFileContents(const std::wstring& a, const std::wstring& b) {
+  WIN32_FILE_ATTRIBUTE_DATA fa{}, fb{};
+  if (!GetFileAttributesExW(a.c_str(), GetFileExInfoStandard, &fa) || !GetFileAttributesExW(b.c_str(), GetFileExInfoStandard, &fb))
+    return false;
+  if (fa.nFileSizeHigh != fb.nFileSizeHigh || fa.nFileSizeLow != fb.nFileSizeLow) return false;
+  std::ifstream ia(a.c_str(), std::ios::binary), ib(b.c_str(), std::ios::binary);
+  std::vector<char> ba(1 << 20), bb(1 << 20);
+  while (ia && ib) {
+    ia.read(ba.data(), ba.size());
+    ib.read(bb.data(), bb.size());
+    if (ia.gcount() != ib.gcount() || std::memcmp(ba.data(), bb.data(), size_t(ia.gcount())) != 0) return false;
+  }
+  return ia.eof() && ib.eof();
+}
+
+void SelectDlssDll() {
+  wchar_t model[16] = {};
+  GetEnvironmentVariableW(L"BB_DLSS_MODEL", model, 16);
+  const wchar_t m = wchar_t(towlower(model[0]));
+  const bool transformer = m == L'k' || m == L'l' || m == L'm';
+  const wchar_t* version = transformer ? L"310.9.16" : L"310.3.0";
+  const std::wstring active = g_runtime + L"\\nvngx_dlss.dll";
+  const std::wstring wanted = g_runtime + L"\\nvngx_dlss." + version + L".dll";
+  if (!Exists(wanted) || !Exists(active)) return;
+  if (SameFileContents(active, wanted)) return;
+  const bool ok = CopyFileW(wanted.c_str(), active.c_str(), FALSE) != 0;
+  LauncherLog(std::string("DLSS: model ") + (model[0] ? Narrow(model) : std::string("auto")) + ", nvngx_dlss.dll set to " +
+              Narrow(version) + (ok ? "" : " FAILED (error " + std::to_string(GetLastError()) + ")"));
+}
+
 std::wstring StartGame(HANDLE* process = nullptr) {
   const std::wstring exe = GameExe();
   if (!Exists(exe)) return L"The game program (DriveClubGame.exe) was not found.";
@@ -3808,6 +3844,7 @@ std::wstring StartGame(HANDLE* process = nullptr) {
     const int m = (std::clamp)(g_c[g_dlss_model].sel, 0, 4);
     SetEnvironmentVariableW(L"BB_DLSS_MODEL", kModels[m]);
   }
+  SelectDlssDll();
   if (g_fgen < 0 && !UserEnv(L"BB_FRAME_GEN")) SetEnvironmentVariableW(L"BB_FRAME_GEN", L"off");
   if (g_telemetry >= 0 && !UserEnv(L"BB_TELEMETRY") && g_c[g_telemetry].sel == 1) SetEnvironmentVariableW(L"BB_TELEMETRY", L"1");
   if (g_triggers >= 0 && g_c[g_triggers].sel == 1) {
