@@ -171,11 +171,20 @@ int32_t Initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice devi
                    PFN_vkGetDeviceProcAddr get_device_proc) {
     if (!state.configured || state.initialized)
         return 0;
-    if (!Check("NGX initialization",
-               NVSDK_NGX_VULKAN_Init_with_ProjectID(
-                   ProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, EngineVersion,
-                   state.data_directory.c_str(), instance, physical, device, get_instance_proc,
-                   get_device_proc, &state.common)))
+    NVSDK_NGX_Result init = NVSDK_NGX_VULKAN_Init_with_ProjectID(
+        ProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, EngineVersion, state.data_directory.c_str(), instance,
+        physical, device, get_instance_proc, get_device_proc, &state.common);
+#ifndef _WIN32
+    // Linux NVIDIA 580 drivers reject the project-ID initialization (0xBAD0000C) and accept the
+    // application-ID one, with the same feature information.
+    if (NVSDK_NGX_FAILED(init)) {
+        Log(1, "NGX project initialization failed (0x%x), retrying with an application id",
+            static_cast<unsigned>(init));
+        init = NVSDK_NGX_VULKAN_Init(0x1337, state.data_directory.c_str(), instance, physical, device,
+                                     get_instance_proc, get_device_proc, &state.common);
+    }
+#endif
+    if (!Check("NGX initialization", init))
         return 0;
     state.initialized = true;
     state.device = device;
@@ -456,6 +465,11 @@ const BbDlssApi api{BBPORT_DLSS_BRIDGE_ABI, Configure,        InstanceExtensions
 
 } // namespace
 
-extern "C" __declspec(dllexport) const BbDlssApi* BbDlssGetApi() {
+#ifdef _WIN32
+#define BB_DLSS_EXPORT __declspec(dllexport)
+#else
+#define BB_DLSS_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" BB_DLSS_EXPORT const BbDlssApi* BbDlssGetApi() {
     return &api;
 }

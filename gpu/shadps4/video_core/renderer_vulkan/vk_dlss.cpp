@@ -18,6 +18,11 @@
 #endif
 #include <windows.h>
 #include "../../../dlss_bridge/bbport_dlss_bridge.h"
+#elif defined(__linux__)
+// Linux: the same bridge as a shared library (libdriveclub_dlss.so, built from gpu/dlss_bridge with the DLSS SDK's
+// libnvsdk_ngx.a) beside the executable, with NVIDIA's libnvidia-ngx-dlss.so.<version> next to it.
+#include <dlfcn.h>
+#include "../../../dlss_bridge/bbport_dlss_bridge.h"
 #endif
 
 namespace Vulkan {
@@ -27,9 +32,11 @@ int Dlss::QualityForScale(float scale) {
     return scale >= 2.9f ? 4 : scale >= 1.95f ? 3 : scale >= 1.65f ? 2 : scale > 1.01f ? 1 : 0;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 
 namespace {
+#ifdef _WIN32
+using ModuleHandle = HMODULE;
 constexpr wchar_t BridgeName[] = L"driveclub_dlss.dll";
 constexpr wchar_t NgxName[] = L"nvngx_dlss.dll";
 
@@ -39,6 +46,45 @@ std::filesystem::path ExecutableDirectory() {
     path.resize(length);
     return std::filesystem::path{path}.parent_path();
 }
+bool NgxPresent(const std::filesystem::path& directory) {
+    return std::filesystem::is_regular_file(directory / NgxName);
+}
+ModuleHandle LoadBridge(const std::filesystem::path& path) {
+    return LoadLibraryW(path.c_str());
+}
+void* BridgeSymbol(ModuleHandle module, const char* name) {
+    return reinterpret_cast<void*>(GetProcAddress(module, name));
+}
+#else
+using ModuleHandle = void*;
+constexpr char BridgeName[] = "libdriveclub_dlss.so";
+
+std::filesystem::path ExecutableDirectory() {
+    std::error_code error;
+    const auto exe = std::filesystem::read_symlink("/proc/self/exe", error);
+    return error ? std::filesystem::current_path() : exe.parent_path();
+}
+// NGX loads the DLSS model library by its versioned name (libnvidia-ngx-dlss.so.310.x) from the path list.
+bool NgxPresent(const std::filesystem::path& directory) {
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+        if (entry.path().filename().string().rfind("libnvidia-ngx-dlss.so", 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+ModuleHandle LoadBridge(const std::filesystem::path& path) {
+    ModuleHandle module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!module) {
+        std::printf("DLSS: %s\n", dlerror());
+    }
+    return module;
+}
+void* BridgeSymbol(ModuleHandle module, const char* name) {
+    return dlsym(module, name);
+}
+#endif
 
 void BridgeLog(int warning, const char* message) {
     std::printf("DLSS: %s%s\n", warning ? "warning: " : "", message);
@@ -70,7 +116,7 @@ bool CollectExtensions(const VkExtensionProperties* required, u32 count,
 } // namespace
 
 struct Dlss::Impl {
-    HMODULE module{};
+    ModuleHandle module{};
     const BbDlssApi* api{};
     std::vector<std::string> instance_extensions, device_extensions;
     std::optional<FeatureDesc> feature;
@@ -93,8 +139,7 @@ Dlss* Dlss::Get() {
             return nullptr;
         }
         const auto directory = ExecutableDirectory();
-        if (!std::filesystem::is_regular_file(directory / BridgeName) ||
-            !std::filesystem::is_regular_file(directory / NgxName)) {
+        if (!std::filesystem::is_regular_file(directory / BridgeName) || !NgxPresent(directory)) {
             return nullptr;
         }
         auto* created = new Dlss;
@@ -111,9 +156,9 @@ Dlss* Dlss::Get() {
 
 Dlss::Dlss() : impl{std::make_unique<Impl>()} {
     const auto directory = ExecutableDirectory();
-    impl->module = LoadLibraryW((directory / BridgeName).c_str());
+    impl->module = LoadBridge(directory / BridgeName);
     const auto get_api =
-        impl->module ? reinterpret_cast<BbDlssGetApiFn>(GetProcAddress(impl->module, "BbDlssGetApi"))
+        impl->module ? reinterpret_cast<BbDlssGetApiFn>(BridgeSymbol(impl->module, "BbDlssGetApi"))
                      : nullptr;
     impl->api = get_api ? get_api() : nullptr;
     // ABI 1 bridges (DLSS only) still work; Frame Generation needs ABI 2.
@@ -128,7 +173,7 @@ Dlss::Dlss() : impl{std::make_unique<Impl>()} {
     }
     std::error_code error;
     std::filesystem::create_directories(data, error);
-    if (!impl->api->Configure(directory.c_str(), data.c_str(), BridgeLog)) {
+    if (!impl->api->Configure(directory.wstring().c_str(), data.wstring().c_str(), BridgeLog)) {
         impl->Disable("bridge configuration failed");
     }
 }

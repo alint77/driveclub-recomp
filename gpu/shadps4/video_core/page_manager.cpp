@@ -44,6 +44,15 @@ extern "C" int runtime_memory_read_backing(uintptr_t address, void* data, uint64
 #include <thread>
 #include <fcntl.h>
 #include <linux/userfaultfd.h>
+// Older kernel headers (Ubuntu 22.04: 5.15) lack these; the values are the kernel ABI (6.x
+// include/uapi/linux/userfaultfd.h). A kernel without them rejects UFFDIO_API and the signal
+// implementation is used instead.
+#ifndef UFFD_FEATURE_WP_HUGETLBFS_SHMEM
+#define UFFD_FEATURE_WP_HUGETLBFS_SHMEM (1 << 12)
+#endif
+#ifndef UFFD_FEATURE_WP_UNPOPULATED
+#define UFFD_FEATURE_WP_UNPOPULATED (1 << 13)
+#endif
 #include <poll.h>
 #include <unordered_set>
 #include <cstdio>

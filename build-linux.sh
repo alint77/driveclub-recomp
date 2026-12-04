@@ -13,6 +13,8 @@
 #   BB_PGO_DIR        profile directory (default pgo)
 #   BB_VULKAN_HEADERS include directory with a recent vulkan/vulkan.h (see packaging/appimage/fetch-deps.sh)
 #   BB_DEPS_DIR       prefix with the AppImage build dependencies (default out/deps)
+#   BB_EXTRA_FLAGS    extra C/C++ flags for every part, e.g. "-march=native" (as build.sh on Windows);
+#                     LibAtrac9's SSE4.1/AVX paths and AVX in libbbgpu need a -march that has them
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
 CC=${CC:-$(command -v cc || command -v gcc || true)}
@@ -59,8 +61,8 @@ cmake_args=(
     -DBB_DIAGNOSTICS=OFF
     -DCMAKE_C_COMPILER="$CC"
     -DCMAKE_CXX_COMPILER="$CXX"
-    -DCMAKE_C_FLAGS="-ffile-prefix-map=$PWD=."
-    -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$PWD=."
+    -DCMAKE_C_FLAGS="-ffile-prefix-map=$PWD=. ${BB_EXTRA_FLAGS:-}"
+    -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$PWD=. ${BB_EXTRA_FLAGS:-}"
 )
 if [ -n "$vulkan_headers" ]; then
     cmake_args+=(-DVulkan_INCLUDE_DIR="$vulkan_headers" -DCMAKE_DISABLE_FIND_PACKAGE_VulkanHeaders=ON)
@@ -78,8 +80,9 @@ fi
 # ATRAC9: the game's audio codec, compiled once without this project's warning policy.
 if [ ! -f out/libatrac9.a ] || [ -n "$(find third_party/LibAtrac9/C/src -newer out/libatrac9.a -name '*.c' -print -quit)" ]; then
     rm -rf out/atrac9 && mkdir -p out/atrac9
+    read -r -a atrac9_extra <<< "${BB_EXTRA_FLAGS:-}"
     for source in third_party/LibAtrac9/C/src/*.c; do
-        "$CC" -std=c99 -O2 -g -w -fPIC -c "$source" -o "out/atrac9/$(basename "${source%.c}").o"
+        "$CC" -std=c99 -O2 -g -w -fPIC "${atrac9_extra[@]}" -c "$source" -o "out/atrac9/$(basename "${source%.c}").o"
     done
     ar rcs out/libatrac9.a out/atrac9/*.o
 fi
@@ -89,6 +92,8 @@ fi
 cflags=(-std=c11 -O2 -g -Wall -Wextra -Wno-format-truncation -Wno-unknown-pragmas
         -Wno-unknown-warning-option -Werror=implicit-function-declaration
         -Werror=incompatible-pointer-types -pthread -fno-pie -ffile-prefix-map="$PWD"=.)
+read -r -a extra_flags <<< "${BB_EXTRA_FLAGS:-}"
+cflags+=("${extra_flags[@]}")
 runtime=(src/runtime*.c)
 "$CC" "${cflags[@]}" -no-pie "${includes[@]}" -I. -Isrc src/probe.c "${runtime[@]}" src/vulkan_smoke.c \
     out/libatrac9.a -Lout/gpu -lbbgpu \
