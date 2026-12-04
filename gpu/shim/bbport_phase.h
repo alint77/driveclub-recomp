@@ -12,7 +12,13 @@
 
 #if BB_NVTX
 #include <x86intrin.h>
+#ifdef _WIN32
 extern "C" char __ImageBase; // the module base (lld/MSVC), for the "B tasks" offsets
+#else
+// ELF: the linker-defined start of this module's ELF header is its load address (same use as __ImageBase).
+extern "C" char __ehdr_start __attribute__((visibility("hidden")));
+#define __ImageBase __ehdr_start
+#endif
 #endif
 
 namespace BbPhase {

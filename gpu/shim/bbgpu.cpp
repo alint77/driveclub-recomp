@@ -251,8 +251,12 @@ static void __llvm_profile_reset_counters(void) { __gcov_reset(); }
 static void StartProfileWriter() {
     std::thread([] {
         Common::SetCurrentThreadName("bb:pgo");
+        // BB_PGO_WRITE_S: seconds between writes (default 30). The benchmark ends through _exit, so a short
+        // interval keeps the end of a timed race in the profile.
+        const char* env = std::getenv("BB_PGO_WRITE_S");
+        const int period = env && std::atoi(env) > 0 ? std::atoi(env) : 30;
         for (;;) {
-            std::this_thread::sleep_for(std::chrono::seconds(30));
+            std::this_thread::sleep_for(std::chrono::seconds(period));
             // Clang's profile runtime merges each write into the same file (%m), so the counters restart at zero.
             const int status = __llvm_profile_write_file();
             __llvm_profile_reset_counters();

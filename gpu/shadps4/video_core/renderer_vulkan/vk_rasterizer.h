@@ -174,6 +174,7 @@ public:
     /// descriptor tables the selection walks; wait until stage B has run the last one.
     void WaitQueuedMemoryWrites();
     u64 last_memory_task = 0;
+    u64 last_memory_task_fn = 0; // profiling builds: the task's code offset, as the wait's NVTX payload
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
     /// recording thread has run everything before a position.
     [[nodiscard]] u64 DrawPipeHead() const {

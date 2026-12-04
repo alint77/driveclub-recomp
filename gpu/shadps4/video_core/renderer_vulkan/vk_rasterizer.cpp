@@ -1250,6 +1250,9 @@ bool Rasterizer::RunInOrder(OrderedTask task, const void* data, u32 size, u64 to
     }();
     if (toggle == BbToggle::PipelinedMemoryWrites && (writes_guest_memory || all_tasks)) {
         last_memory_task = draw_pipe->Head();
+#if BB_NVTX
+        last_memory_task_fn = reinterpret_cast<std::uintptr_t>(task);
+#endif
     }
     return true;
 }
@@ -1258,7 +1261,7 @@ void Rasterizer::WaitQueuedMemoryWrites() {
     // bbport: the selection reads guest memory (SRT walk, fetch V#s, sharps) a queued
     // WriteData or DmaData may still change; only that packet has to have run, not the whole ring.
     if (draw_pipe && last_memory_task && OnStageA()) {
-        draw_pipe->WaitFor(last_memory_task);
+        draw_pipe->WaitFor(last_memory_task, last_memory_task_fn);
     }
 }
 

@@ -136,11 +136,11 @@ public:
     }
 
     /// Stage A: waits until stage B has run everything before `position` (it keeps going after it).
-    void WaitFor(u64 position) {
+    void WaitFor(u64 position, [[maybe_unused]] u64 tag = 0) {
         if (Reached(position)) {
             return;
         }
-        BB_NVTX_SCOPE(BbNvtx::AWaitWrite);
+        BB_NVTX_SCOPE(BbNvtx::AWaitWrite, tag); // payload (profiling): the task function's address
         WaitUntilConsumed(position);
     }
 
