@@ -7,6 +7,12 @@ Follow-up to [cpu-perf-handoff.md](cpu-perf-handoff.md) on new hardware: a VM wi
 Benchmark: the eight-car heavy-rain race, 6 s from the start, 1080p output, DLSS preset K Quality
 (1280x720 -> 1920x1080), uncapped (`BB_FPS_LIMIT=1000`, Immediate present).
 
+> **Correction (same day):** every run below had a Moonlight stream connected (Sunshine capturing and encoding the
+> game). With the stream disconnected the same benchmark runs at ~97 FPS instead of ~70 (old-profile PGO build,
+> 2 runs each), so the absolute FPS and the per-thread loads below are those of a streamed session; the A/B
+> differences (each pair raced under the same condition) stand. PGO on vs off, no stream: 97.7 vs 89.4 FPS (+9%).
+> Benchmark with the stream disconnected.
+
 ## Where the time goes (release build, no instrumentation)
 
 68.9 FPS (14.5 ms/frame); the process uses 4.66 CPUs of 11; GPU about 64% busy.
