@@ -11,7 +11,8 @@ Benchmark: the eight-car heavy-rain race, 6 s from the start, 1080p output, DLSS
 > game). With the stream disconnected the same benchmark runs at ~97 FPS instead of ~70 (old-profile PGO build,
 > 2 runs each), so the absolute FPS and the per-thread loads below are those of a streamed session; the A/B
 > differences (each pair raced under the same condition) stand. PGO on vs off, no stream: 97.7 vs 89.4 FPS (+9%).
-> Benchmark with the stream disconnected.
+> Benchmark with the stream disconnected. The cost came from Sunshine's x11 capture (frames copied through system
+> memory); with `capture = nvfbc` a connected stream costs ~4% (~94 FPS).
 
 ## Where the time goes (release build, no instrumentation)
 
