@@ -1468,6 +1468,15 @@ void TextureCache::UntrackImageTail(ImageId image_id) {
 }
 
 void TextureCache::GarbageCollectImages() {
+    static const bool vram_gc_opt = [] {
+        const char* env = std::getenv("BB_VRAM_GC_OPT");
+        return !(env && env[0] == '0');
+    }();
+    static const u64 idle_tex_ticks = [] {
+        const char* env = std::getenv("BB_TEX_IDLE_TICKS");
+        return env ? std::strtoull(env, nullptr, 10) : 9000ull;
+    }();
+    u64 current_budget = 0;
     if (instance.CanReportMemoryUsage()) {
         total_used_memory = instance.GetDeviceMemoryUsage();
         // bbport: on integrated GPUs (Steam Deck) the usage covers system-memory heaps holding
@@ -1490,15 +1499,50 @@ void TextureCache::GarbageCollectImages() {
             return !(env && env[0] == '0');
         }();
         if (instance.IsIntegrated() || driver_budget || forced_budget) {
-            const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
-            if (budget != 0) {
-                trigger_gc_memory = budget / 10 * 7;
-                pressure_gc_memory = budget / 100 * 85;
-                critical_gc_memory = budget / 100 * 95;
+            current_budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
+            if (current_budget != 0) {
+                trigger_gc_memory = current_budget / 10 * 7;
+                pressure_gc_memory = current_budget / 100 * 85;
+                critical_gc_memory = current_budget / 100 * 95;
             }
         }
     }
+    if (vram_gc_opt) {
+        if (total_used_memory >= pressure_gc_memory && pressure_gc_memory != 0) {
+            PurgeUniqueImagePool(instance.GetAllocator(), true);
+            total_used_memory = instance.CanReportMemoryUsage() ? instance.GetDeviceMemoryUsage() : total_used_memory;
+        } else if ((gc_tick & 127) == 0) {
+            PurgeUniqueImagePool(instance.GetAllocator(), false);
+        }
+    }
     if (total_used_memory < trigger_gc_memory) {
+        // bbport: gentle idle eviction of stale sampled-only textures from unloaded menus,
+        // previous cars, or earlier tracks so VRAM does not climb to 7-8 GB across races.
+        // Only evicts CPU-uploaded sampled textures untouched for ~25-60s+ (paced to 2/check).
+        if (vram_gc_opt && idle_tex_ticks > 0 && (gc_tick & 31) == 0) {
+            const bool over_half = current_budget != 0 && total_used_memory >= current_budget / 2;
+            const u64 min_age = over_half ? idle_tex_ticks : idle_tex_ticks * 2;
+            if (gc_tick > min_age) {
+                std::scoped_lock lock{mutex};
+                size_t budget_evicts = 2;
+                u32 visits = 0;
+                lru_cache.ForEachItemBelow(gc_tick - min_age, [&](ImageId image_id) {
+                    if (budget_evicts == 0 || ++visits > 64) {
+                        return true;
+                    }
+                    auto& image = slot_images[image_id];
+                    if (image.SafeToDownload() || True(image.flags & ImageFlagBits::GpuModified)) {
+                        lru_cache.Touch(image.lru_id, gc_tick);
+                        return false;
+                    }
+                    --budget_evicts;
+                    ++gc_evictions;
+                    if constexpr (BB_DIAGNOSTICS) BbTrace::evictions.fetch_add(1, std::memory_order_relaxed);
+                    FreeImage(image_id);
+                    return false;
+                });
+            }
+        }
         return;
     }
     std::scoped_lock lock{mutex};

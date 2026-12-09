@@ -128,6 +128,13 @@ u64 PoolCapBytes(VmaAllocator allocator) {
                 local += props->memoryHeaps[i].size;
             }
         }
+        // bbport: keep the recycled image pool bounded (128 MiB on 8 GB cards, 256 MiB on 16+ GB)
+        // instead of holding up to 512 MiB of destroyed images across menu/track transitions.
+        const char* gc_opt_env = std::getenv("BB_VRAM_GC_OPT");
+        const bool gc_opt = !(gc_opt_env && gc_opt_env[0] == '0');
+        if (gc_opt) {
+            return std::clamp<u64>(local / 64, 64ull << 20, 256ull << 20);
+        }
         return std::clamp<u64>(local / 16, 128ull << 20, 1024ull << 20);
     }();
     return cap;
@@ -158,6 +165,11 @@ void PurgePool(VmaAllocator allocator, bool all) {
 
 UniqueImage::~UniqueImage() {
     Destroy();
+}
+
+void PurgeUniqueImagePool(VmaAllocator allocator, bool all) {
+    std::scoped_lock lk{pool_mutex};
+    PurgePool(allocator, all);
 }
 
 #if BB_NVTX

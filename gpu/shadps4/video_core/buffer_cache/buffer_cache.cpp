@@ -264,6 +264,19 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
     }
 
+    slab_alloc_enabled = [] {
+        const char* env = std::getenv("BB_BUFFER_CACHE_SLAB");
+        return !(env && env[0] == '0');
+    }();
+    buffer_gc_enabled = slab_alloc_enabled && [] {
+        const char* env = std::getenv("BB_BUFFER_CACHE_GC");
+        return !(env && env[0] == '0');
+    }();
+    buffer_gc_idle_ticks = [] {
+        const char* env = std::getenv("BB_BUFFER_GC_IDLE_TICKS");
+        return env ? std::strtoull(env, nullptr, 10) : 12000ull;
+    }();
+
     Vulkan::g_bb_describe_fault = [](u64 address) -> std::string {
         return g_bb_cache ? g_bb_cache->DescribeFault(address) : std::string{};
     };
@@ -272,7 +285,21 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
 
 BufferCache::~BufferCache() {
     g_bb_cache = nullptr;
+    arenas.clear();
     bda_pagetable_buffer.reset();
+    for (auto& slab : sparse_slabs) {
+        if (slab.memory) {
+            if (slab.base) {
+                instance.GetDevice().unmapMemory(slab.memory);
+            }
+            instance.GetDevice().freeMemory(slab.memory);
+        }
+    }
+    sparse_slabs.clear();
+    for (const auto mem : legacy_allocations) {
+        instance.GetDevice().freeMemory(mem);
+    }
+    legacy_allocations.clear();
     for (const auto mem : bda_pt_allocations) {
         instance.GetDevice().freeMemory(mem);
     }
@@ -1614,8 +1641,220 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     return new_arena;
 }
 
+bool BufferCache::AllocateSlabRun(u32 max_blocks, u32& out_slab_idx, u32& out_slot, u32& out_count) {
+    const auto take_from_slab = [&](u32 idx) -> bool {
+        auto& slab = sparse_slabs[idx];
+        if (!slab.memory || slab.used_count >= SLAB_BLOCKS) {
+            return false;
+        }
+        for (u32 w = 0; w < 4; ++w) {
+            const u64 free_bits = ~slab.used_mask[w];
+            if (free_bits == 0) {
+                continue;
+            }
+            const u32 bit = static_cast<u32>(std::countr_zero(free_bits));
+            const u32 start_slot = w * 64 + bit;
+            u32 count = 0;
+            while (count < max_blocks && start_slot + count < SLAB_BLOCKS) {
+                const u32 s = start_slot + count;
+                if ((slab.used_mask[s >> 6] >> (s & 63)) & 1ull) {
+                    break;
+                }
+                ++count;
+            }
+            for (u32 k = 0; k < count; ++k) {
+                const u32 s = start_slot + k;
+                slab.used_mask[s >> 6] |= (1ull << (s & 63));
+            }
+            slab.used_count += count;
+            out_slab_idx = idx;
+            out_slot = start_slot;
+            out_count = count;
+            return true;
+        }
+        return false;
+    };
+
+    for (u32 i = 0; i < sparse_slabs.size(); ++i) {
+        if (take_from_slab(i)) {
+            return true;
+        }
+    }
+
+    const u64 slab_bytes = u64{SLAB_BLOCKS} << block_shift;
+    const vk::MemoryAllocateFlagsInfo addressable = {.flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
+    auto alloc = instance.GetDevice().allocateMemory({
+        .pNext = &addressable,
+        .allocationSize = slab_bytes,
+        .memoryTypeIndex = arena_memory_type_index,
+    });
+    bool spilled = false;
+    if (alloc.result == vk::Result::eErrorOutOfDeviceMemory && spill_memory_type_index != ~0u) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) {
+            std::printf("GPU: the card's memory is full, buffer data goes to system memory. "
+                        "The frame rate drops instead of the game ending.\n");
+            std::fflush(stdout);
+        }
+        alloc = instance.GetDevice().allocateMemory({
+            .pNext = &addressable,
+            .allocationSize = slab_bytes,
+            .memoryTypeIndex = spill_memory_type_index,
+        });
+        spilled = (alloc.result == vk::Result::eSuccess);
+    }
+    if (alloc.result != vk::Result::eSuccess) {
+        static std::atomic<u32> failed{0};
+        const u32 n = failed.fetch_add(1) + 1;
+        if (n <= 3 || n % 512 == 0) {
+            LOG_WARNING(Render_Vulkan,
+                        "No memory for {} bytes of buffer slab ({} failures so far); the pages stay empty",
+                        slab_bytes, n);
+        }
+        return false;
+    }
+    u8* mapped_base = nullptr;
+    if (arena_host_visible) {
+        const auto mapping = instance.GetDevice().mapMemory(*alloc, 0, vk::WholeSize);
+        if (mapping.result == vk::Result::eSuccess) {
+            mapped_base = static_cast<u8*>(mapping.value);
+        }
+    }
+#if BB_NVTX
+    if (spilled) {
+        resident_bytes_spill.fetch_add(slab_bytes, std::memory_order_relaxed);
+    } else {
+        resident_bytes_local.fetch_add(slab_bytes, std::memory_order_relaxed);
+    }
+    resident_allocs.fetch_add(1, std::memory_order_relaxed);
+#endif
+    u32 idx = static_cast<u32>(sparse_slabs.size());
+    for (u32 i = 0; i < sparse_slabs.size(); ++i) {
+        if (!sparse_slabs[i].memory) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == sparse_slabs.size()) {
+        sparse_slabs.emplace_back();
+    }
+    auto& slab = sparse_slabs[idx];
+    slab.memory = *alloc;
+    slab.base = mapped_base;
+    slab.spilled = spilled;
+    slab.used_count = 0;
+    slab.used_mask.fill(0);
+    slab.block_guest.fill(~0ULL);
+    slab.block_last_tick.fill(0);
+    return take_from_slab(idx);
+}
+
+void BufferCache::TickGc() {
+    ++bc_tick;
+    if (!slab_alloc_enabled) {
+        return;
+    }
+    // Reclaim slab slots whose unbind + BDA-zero submission has retired on the GPU.
+    while (!pending_free_slots.empty() && scheduler.IsFree(pending_free_slots.front().free_tick)) {
+        const auto entry = pending_free_slots.front();
+        pending_free_slots.pop_front();
+        auto& slab = sparse_slabs[entry.slab_idx];
+        slab.used_mask[entry.slot >> 6] &= ~(1ull << (entry.slot & 63));
+        --slab.used_count;
+        if (slab.used_count == 0 && slab.memory) {
+            u32 empty_live = 0;
+            for (const auto& s : sparse_slabs) {
+                if (s.memory && s.used_count == 0) {
+                    ++empty_live;
+                }
+            }
+            // Keep 1 empty 16 MiB slab as headroom; return any additional empty slabs to the GPU.
+            if (empty_live > 1) {
+                if (slab.base) {
+                    instance.GetDevice().unmapMemory(slab.memory);
+                }
+                instance.GetDevice().freeMemory(slab.memory);
+                const u64 slab_bytes = u64{SLAB_BLOCKS} << block_shift;
+#if BB_NVTX
+                if (slab.spilled) {
+                    resident_bytes_spill.fetch_sub(slab_bytes, std::memory_order_relaxed);
+                } else {
+                    resident_bytes_local.fetch_sub(slab_bytes, std::memory_order_relaxed);
+                }
+#endif
+                slab.memory = VK_NULL_HANDLE;
+                slab.base = nullptr;
+                slab.spilled = false;
+            }
+        }
+    }
+    if (!buffer_gc_enabled) {
+        return;
+    }
+    // Periodically clear the fast resident cache so active blocks refresh block_last_tick.
+    if ((bc_tick & 255) == 0) {
+        resident_block_cache.fill(0);
+    }
+    if ((bc_tick & 63) != 0 || buffer_gc_idle_ticks == 0 || bc_tick <= buffer_gc_idle_ticks ||
+        sparse_slabs.empty()) {
+        return;
+    }
+    const size_t slab_idx = gc_slab_cursor++ % sparse_slabs.size();
+    auto& slab = sparse_slabs[slab_idx];
+    if (!slab.memory || slab.used_count == 0) {
+        return;
+    }
+    u32 budget = 32; // up to 2 MiB reclaimed per GC step
+    const u64 retire_tick = scheduler.CurrentTick() + 1;
+    for (u32 slot = 0; slot < SLAB_BLOCKS && budget > 0; ++slot) {
+        const u64 guest_block = slab.block_guest[slot];
+        if (guest_block == ~0ULL) {
+            continue;
+        }
+        if (bc_tick - slab.block_last_tick[slot] < buffer_gc_idle_ticks) {
+            continue;
+        }
+        const VAddr addr = guest_block << block_shift;
+        if (gpu_modified_ranges.Intersects(addr, block_size) ||
+            gpu_byte_map.Any(addr, block_size) ||
+            memory_tracker->IsRegionGpuModified(addr, block_size)) {
+            slab.block_last_tick[slot] = bc_tick;
+            continue;
+        }
+        const u64 page = guest_block >> blocks_per_arena_page_shift;
+        if (page >= num_arena_pages) {
+            continue;
+        }
+        const Buffer* arena = address_space[page];
+        if (!arena || addr < arena->cpu_addr || addr + block_size > arena->cpu_addr + arena->SizeBytes()) {
+            continue;
+        }
+        resident_ranges.Subtract(guest_block, guest_block + 1);
+        resident_block_cache[guest_block & 511] = 0;
+        memory_tracker->MarkRegionAsCpuModified(addr, block_size);
+        const u64 pt_off = guest_block * sizeof(vk::DeviceAddress);
+        if (!bda_pagetable_sparse ||
+            ((pt_off >> bda_pt_block_shift) < bda_pt_committed.size() &&
+             bda_pt_committed[pt_off >> bda_pt_block_shift])) {
+            runtime.FillBuffer(bda_pagetable_buffer.get(), pt_off, sizeof(vk::DeviceAddress), 0u);
+        }
+        BindsForArena(arena)->binds.push_back(vk::SparseMemoryBind{
+            .resourceOffset = addr - arena->cpu_addr,
+            .size = block_size,
+            .memory = guard_memory,
+            .memoryOffset = 0,
+        });
+        slab.block_guest[slot] = ~0ULL;
+        pending_free_slots.push_back({static_cast<u32>(slab_idx), slot, retire_tick});
+        --budget;
+#if BB_NVTX
+        reclaimed_blocks_total.fetch_add(1, std::memory_order_relaxed);
+#endif
+    }
+}
+
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
-    // Fast path for 1-2 block arena lookups (95%+ of binds): resident_ranges only grows.
+    // Fast path for 1-2 block arena lookups (95%+ of binds).
     if (first_block == last_block) {
         if (resident_block_cache[first_block & 511] == first_block + 1) [[likely]] {
             return;
@@ -1625,6 +1864,19 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
             resident_block_cache[last_block & 511] == last_block + 1) [[likely]] {
             return;
         }
+    }
+    if (buffer_gc_enabled) {
+        resident_ranges.ForEachInRange(first_block, last_block + 1, [&](const Backing& b) {
+            if (b.slab_idx < sparse_slabs.size()) {
+                auto& slab = sparse_slabs[b.slab_idx];
+                const u64 s = std::max(first_block, b.start);
+                const u64 e = std::min(last_block + 1, b.end);
+                const u64 base_slot = b.offset + (s - b.start);
+                for (u64 k = 0; k < (e - s); ++k) {
+                    slab.block_last_tick[base_slot + k] = bc_tick;
+                }
+            }
+        });
     }
     u32 resident_blocks{};
     IntervalList bind_ranges;
@@ -1642,91 +1894,128 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     }
     BbStats::Timer timer{BbStats::t_resident};
 
-    // Shaders reach the arenas by raw device address, so the memory behind them has to be allocated with the
-    // device address flag. Without it a driver is free to keep that memory out of its address space, and AMD
-    // cards then fault on reads inside the arena.
-    const vk::MemoryAllocateFlagsInfo addressable = {.flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
-    const vk::MemoryAllocateInfo alloc_info = {
-        .pNext = &addressable,
-        .allocationSize = resident_blocks << block_shift,
-        .memoryTypeIndex = arena_memory_type_index,
-    };
-    auto alloc = instance.GetDevice().allocateMemory(alloc_info);
-    bool spilled = false;
-    if (alloc.result == vk::Result::eErrorOutOfDeviceMemory && spill_memory_type_index != ~0u) {
-        static std::atomic<bool> told{false};
-        if (!told.exchange(true)) {
-            std::printf("GPU: the card's memory is full, buffer data goes to system memory. "
-                        "The frame rate drops instead of the game ending.\n");
-            std::fflush(stdout);
-        }
-        alloc = instance.GetDevice().allocateMemory({.pNext = &addressable,
-                                                    .allocationSize = alloc_info.allocationSize,
-                                                    .memoryTypeIndex = spill_memory_type_index});
-        spilled = (alloc.result == vk::Result::eSuccess);
-    }
-    if (alloc.result != vk::Result::eSuccess) {
-        // Out of room in system memory too. Leaving these pages unbound shows wrong pixels where the
-        // game reads them; stopping the port is what the assert here used to do.
-        static std::atomic<u32> failed{0};
-        const u32 n = failed.fetch_add(1) + 1;
-        if (n <= 3 || n % 512 == 0) {
-            LOG_WARNING(Render_Vulkan,
-                        "No memory for {} bytes of buffer data ({} failures so far); the pages stay empty",
-                        alloc_info.allocationSize, n);
-        }
-        return;
-    }
-#if BB_NVTX
-    if (spilled) {
-        resident_bytes_spill.fetch_add(alloc_info.allocationSize, std::memory_order_relaxed);
-    } else {
-        resident_bytes_local.fetch_add(alloc_info.allocationSize, std::memory_order_relaxed);
-    }
-    resident_allocs.fetch_add(1, std::memory_order_relaxed);
-#endif
-    const vk::DeviceMemory device_memory = *alloc;
-    u8* mapped_base = nullptr;
-    if (arena_host_visible) {
-        const auto mapping = instance.GetDevice().mapMemory(device_memory, 0, vk::WholeSize);
-        if (mapping.result == vk::Result::eSuccess) {
-            mapped_base = static_cast<u8*>(mapping.value);
-        }
-    }
-
     boost::container::small_vector<vk::BufferCopy, 8> copies;
     const auto staging =
         staging_pool.Request(resident_blocks * sizeof(vk::DeviceAddress), MemoryType::HostUncached);
-
-    u64 memory_offset{};
     ArenaBinds* binds = BindsForArena(arena);
     auto* bda_addrs = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
     u64 offset = staging.offset;
-    for (const auto& range : bind_ranges) {
-        Backing backing;
-        backing.start = range.start;
-        backing.end = range.end;
-        backing.memory = device_memory;
-        backing.offset = memory_offset >> block_shift; // in blocks, like start and end (Backing::SubRange)
-        backing.base = mapped_base;
-        resident_ranges.Add(backing);
 
-        LOG_INFO(Render, "Making range start={}, end={} resident", backing.start, backing.end);
+    if (slab_alloc_enabled) {
+        for (const auto& range : bind_ranges) {
+            u64 cur = range.start;
+            while (cur < range.end) {
+                const u32 need = static_cast<u32>(std::min<u64>(range.end - cur, SLAB_BLOCKS));
+                u32 slab_idx = 0, slot = 0, got = 0;
+                if (!AllocateSlabRun(need, slab_idx, slot, got)) {
+                    break;
+                }
+                auto& slab = sparse_slabs[slab_idx];
+                for (u32 k = 0; k < got; ++k) {
+                    slab.block_guest[slot + k] = cur + k;
+                    slab.block_last_tick[slot + k] = bc_tick;
+                }
+                Backing backing;
+                backing.start = cur;
+                backing.end = cur + got;
+                backing.memory = slab.memory;
+                backing.offset = slot;
+                backing.base = slab.base;
+                backing.slab_idx = slab_idx;
+                resident_ranges.Add(backing);
 
-        const auto& bind = binds->binds.emplace_back(vk::SparseMemoryBind{
-            .resourceOffset = (range.start << block_shift) - arena->cpu_addr,
-            .size = (range.end - range.start) << block_shift,
-            .memory = device_memory,
-            .memoryOffset = memory_offset,
-        });
-        memory_offset += bind.size;
-
-        for (u32 block = 0; block < bind.size; block += block_size) {
-            *(bda_addrs++) = arena->BufferDeviceAddress() + bind.resourceOffset + block;
+                const auto& bind = binds->binds.emplace_back(vk::SparseMemoryBind{
+                    .resourceOffset = (cur << block_shift) - arena->cpu_addr,
+                    .size = u64{got} << block_shift,
+                    .memory = slab.memory,
+                    .memoryOffset = u64{slot} << block_shift,
+                });
+                for (u32 block = 0; block < bind.size; block += block_size) {
+                    *(bda_addrs++) = arena->BufferDeviceAddress() + bind.resourceOffset + block;
+                }
+                const u64 copy_size = u64{got} * sizeof(vk::DeviceAddress);
+                copies.emplace_back(offset, cur * sizeof(vk::DeviceAddress), copy_size);
+                offset += copy_size;
+                cur += got;
+            }
         }
-        const u64 copy_size = (backing.end - backing.start) * sizeof(vk::DeviceAddress);
-        copies.emplace_back(offset, backing.start * sizeof(vk::DeviceAddress), copy_size);
-        offset += copy_size;
+    } else {
+        // Legacy per-gap allocation fallback (BB_BUFFER_CACHE_SLAB=0).
+        const vk::MemoryAllocateFlagsInfo addressable = {.flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
+        const vk::MemoryAllocateInfo alloc_info = {
+            .pNext = &addressable,
+            .allocationSize = resident_blocks << block_shift,
+            .memoryTypeIndex = arena_memory_type_index,
+        };
+        auto alloc = instance.GetDevice().allocateMemory(alloc_info);
+        bool spilled = false;
+        if (alloc.result == vk::Result::eErrorOutOfDeviceMemory && spill_memory_type_index != ~0u) {
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true)) {
+                std::printf("GPU: the card's memory is full, buffer data goes to system memory. "
+                            "The frame rate drops instead of the game ending.\n");
+                std::fflush(stdout);
+            }
+            alloc = instance.GetDevice().allocateMemory({.pNext = &addressable,
+                                                        .allocationSize = alloc_info.allocationSize,
+                                                        .memoryTypeIndex = spill_memory_type_index});
+            spilled = (alloc.result == vk::Result::eSuccess);
+        }
+        if (alloc.result != vk::Result::eSuccess) {
+            static std::atomic<u32> failed{0};
+            const u32 n = failed.fetch_add(1) + 1;
+            if (n <= 3 || n % 512 == 0) {
+                LOG_WARNING(Render_Vulkan,
+                            "No memory for {} bytes of buffer data ({} failures so far); the pages stay empty",
+                            alloc_info.allocationSize, n);
+            }
+            return;
+        }
+        legacy_allocations.push_back(*alloc);
+#if BB_NVTX
+        if (spilled) {
+            resident_bytes_spill.fetch_add(alloc_info.allocationSize, std::memory_order_relaxed);
+        } else {
+            resident_bytes_local.fetch_add(alloc_info.allocationSize, std::memory_order_relaxed);
+        }
+        resident_allocs.fetch_add(1, std::memory_order_relaxed);
+#endif
+        const vk::DeviceMemory device_memory = *alloc;
+        u8* mapped_base = nullptr;
+        if (arena_host_visible) {
+            const auto mapping = instance.GetDevice().mapMemory(device_memory, 0, vk::WholeSize);
+            if (mapping.result == vk::Result::eSuccess) {
+                mapped_base = static_cast<u8*>(mapping.value);
+            }
+        }
+        u64 memory_offset{};
+        for (const auto& range : bind_ranges) {
+            Backing backing;
+            backing.start = range.start;
+            backing.end = range.end;
+            backing.memory = device_memory;
+            backing.offset = memory_offset >> block_shift;
+            backing.base = mapped_base;
+            resident_ranges.Add(backing);
+
+            const auto& bind = binds->binds.emplace_back(vk::SparseMemoryBind{
+                .resourceOffset = (range.start << block_shift) - arena->cpu_addr,
+                .size = (range.end - range.start) << block_shift,
+                .memory = device_memory,
+                .memoryOffset = memory_offset,
+            });
+            memory_offset += bind.size;
+
+            for (u32 block = 0; block < bind.size; block += block_size) {
+                *(bda_addrs++) = arena->BufferDeviceAddress() + bind.resourceOffset + block;
+            }
+            const u64 copy_size = (backing.end - backing.start) * sizeof(vk::DeviceAddress);
+            copies.emplace_back(offset, backing.start * sizeof(vk::DeviceAddress), copy_size);
+            offset += copy_size;
+        }
+    }
+    if (copies.empty()) {
+        return;
     }
 
     // AMD faults a shader that touches an unbound page, NVIDIA answers zero. The block just before
@@ -2086,13 +2375,18 @@ void BufferCache::DumpVramSummary() const {
             cur = next;
         }
     }
+    u32 live_slabs = 0;
+    for (const auto& s : sparse_slabs) {
+        if (s.memory) ++live_slabs;
+    }
     std::printf("VRAM_REPORT BufferCache: block_size=%u KiB, bda_pagetable=%.1f/%.1f MiB%s, stream_buf=%.1f MiB, "
-                "resident_local=%.1f MiB (%llu allocs, ranges=%.1f MiB), resident_spill=%.1f MiB\n",
+                "resident_local=%.1f MiB (%llu allocs, slabs=%u, ranges=%.1f MiB, reclaimed=%llu blks), resident_spill=%.1f MiB\n",
                 block_size >> 10,
                 (bda_pagetable_sparse ? bda_pt_resident_bytes.load(std::memory_order_relaxed) : bda_bytes) / 1048576.0,
                 bda_bytes / 1048576.0, bda_pagetable_sparse ? "(sparse)" : "(dense)",
                 double(STREAM_BUFFER_SIZE) / 1048576.0,
-                local_bytes / 1048576.0, (unsigned long long)allocs, range_bytes / 1048576.0,
+                local_bytes / 1048576.0, (unsigned long long)allocs, live_slabs, range_bytes / 1048576.0,
+                (unsigned long long)reclaimed_blocks_total.load(std::memory_order_relaxed),
                 spill_bytes / 1048576.0);
     std::vector<std::pair<u64, u64>> buckets(by_256mb.begin(), by_256mb.end());
     std::sort(buckets.begin(), buckets.end(), [](const auto& a, const auto& b) { return a.second > b.second; });

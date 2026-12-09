@@ -85,6 +85,7 @@ public:
 /// bbport: BB_FEWER_BARRIERS, on unless =0 (image.cpp GetBarriers, vk_rasterizer.cpp depth target setup,
 /// vk_scheduler.cpp BeginRendering).
 bool FewerBarriers();
+void PurgeUniqueImagePool(VmaAllocator allocator, bool all);
 #if BB_NVTX
 std::pair<u64, size_t> GetUniqueImagePoolStats();
 #endif

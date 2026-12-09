@@ -80,6 +80,9 @@ public:
         return stream_buffer;
     }
 
+    /// bbport: advances GC tick, frees retired sparse slab slots, and reclaims long-idle read-only blocks.
+    void TickGc();
+
 #if BB_NVTX
     void DumpVramSummary() const;
     u64 GetResidentLocalBytes() const noexcept {
@@ -280,18 +283,45 @@ private:
         u64 offset; ///< into `memory`, in blocks like start and end
         /// Host mapping of the whole allocation (host visible arena memory), or null.
         u8* base{};
+        u32 slab_idx{~0u};
         constexpr bool CanMergeWith(const Backing& other) const noexcept {
-            return memory == other.memory && base == other.base && offset + (end - start) == other.offset;
+            return memory == other.memory && base == other.base && slab_idx == other.slab_idx &&
+                   offset + (end - start) == other.offset;
         }
         constexpr Backing SubRange(u64 a, u64 b) const noexcept {
-            return {{a, b}, memory, offset + (a - start), base};
+            return {{a, b}, memory, offset + (a - start), base, slab_idx};
         }
     };
     IntervalList<Backing> resident_ranges;
+    static constexpr u32 SLAB_BLOCKS = 256; // 256 * 64 KiB = 16 MiB per slab
+    struct SparseSlab {
+        vk::DeviceMemory memory{};
+        u8* base{};
+        bool spilled{false};
+        u32 used_count{0};
+        std::array<u64, 4> used_mask{};
+        std::array<u64, SLAB_BLOCKS> block_guest{};
+        std::array<u64, SLAB_BLOCKS> block_last_tick{};
+    };
+    struct PendingSlabFree {
+        u32 slab_idx;
+        u32 slot;
+        u64 free_tick;
+    };
+    bool slab_alloc_enabled{true};
+    bool buffer_gc_enabled{true};
+    u64 buffer_gc_idle_ticks{12000};
+    u64 bc_tick{0};
+    size_t gc_slab_cursor{0};
+    std::vector<SparseSlab> sparse_slabs;
+    std::deque<PendingSlabFree> pending_free_slots;
+    std::vector<vk::DeviceMemory> legacy_allocations;
+    bool AllocateSlabRun(u32 max_blocks, u32& out_slab_idx, u32& out_slot, u32& out_count);
 #if BB_NVTX
     std::atomic<u64> resident_bytes_local{0};
     std::atomic<u64> resident_bytes_spill{0};
     std::atomic<u64> resident_allocs{0};
+    std::atomic<u64> reclaimed_blocks_total{0};
 #endif
     // Direct-mapped cache of known-resident block indices (resident_ranges only grows).
     std::array<u64, 512> resident_block_cache{};
