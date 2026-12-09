@@ -199,19 +199,6 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         }
     }
 
-    const u64 bda_pagetable_size =
-        (blocks_per_arena_page * num_arena_pages) * sizeof(vk::DeviceAddress);
-    fault_manager = std::make_unique<FaultManager>(instance, scheduler, *this, block_shift,
-                                                   blocks_per_arena_page * num_arena_pages);
-    bda_pagetable_buffer = std::make_unique<Buffer>(
-        instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
-    runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
-
-    Vulkan::g_bb_describe_fault = [](u64 address) -> std::string {
-        return g_bb_cache ? g_bb_cache->DescribeFault(address) : std::string{};
-    };
-    g_bb_cache = this;
-
     // The zeroed guard block, on the drivers that support aliasing one memory over many ranges (AMD
     // by default in this port). AMD faults a shader that reads an unbound page; NVIDIA answers zero.
     if (sparse_aliased_enabled) {
@@ -235,10 +222,61 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         std::printf("GPU: guard page for buffers that are read past the end: %s\n",
                     guard_memory ? "on" : "off");
     }
+
+    const u64 bda_pagetable_size =
+        (blocks_per_arena_page * num_arena_pages) * sizeof(vk::DeviceAddress);
+    fault_manager = std::make_unique<FaultManager>(instance, scheduler, *this, block_shift,
+                                                   blocks_per_arena_page * num_arena_pages);
+    const bool want_sparse_pt = [] {
+        const char* env = std::getenv("BB_SPARSE_BDA_PAGETABLE");
+        return !(env && env[0] == '0');
+    }();
+    const bool strict_nonresident =
+        instance.GetPhysicalDevice().getProperties().sparseProperties.residencyNonResidentStrict != VK_FALSE;
+    if (want_sparse_pt && (strict_nonresident || guard_memory)) {
+        auto sparse_pt = std::make_unique<Buffer>(
+            instance, 0, bda_pagetable_size, MemoryType::Sparse, "BDA Page Table Buffer (Sparse)");
+        if (sparse_pt->Handle()) {
+            const auto pt_reqs = device.getBufferMemoryRequirements(sparse_pt->Handle());
+            const u64 pt_blk = Common::AlignUp(std::max<u64>(pt_reqs.alignment, MIN_BLOCK_SIZE), pt_reqs.alignment);
+            const auto pt_mem = FindMemoryType(instance.GetMemoryProperties(),
+                                               vk::MemoryPropertyFlagBits::eDeviceLocal,
+                                               pt_reqs.memoryTypeBits);
+            if (pt_mem && std::popcount(pt_blk) == 1 && (strict_nonresident || pt_blk == block_size)) {
+                bda_pagetable_buffer = std::move(sparse_pt);
+                bda_pagetable_sparse = true;
+                bda_pt_block_size = pt_blk;
+                bda_pt_block_shift = std::bit_width(pt_blk) - 1;
+                bda_pt_memory_type = *pt_mem;
+                bda_pt_committed.assign((bda_pagetable_size + pt_blk - 1) >> bda_pt_block_shift, 0);
+                if (!strict_nonresident && guard_memory) {
+                    GuardWholeArena(bda_pagetable_buffer.get());
+                }
+                std::printf("GPU: sparse BDA page table enabled (%llu MiB virtual, %llu KiB blocks)\n",
+                            static_cast<unsigned long long>(bda_pagetable_size >> 20),
+                            static_cast<unsigned long long>(pt_blk >> 10));
+            }
+        }
+    }
+    if (!bda_pagetable_buffer) {
+        bda_pagetable_buffer = std::make_unique<Buffer>(
+            instance, 0, bda_pagetable_size, MemoryType::DeviceLocal, "BDA Page Table Buffer");
+        runtime.FillBuffer(bda_pagetable_buffer.get(), 0u, bda_pagetable_size, 0u);
+    }
+
+    Vulkan::g_bb_describe_fault = [](u64 address) -> std::string {
+        return g_bb_cache ? g_bb_cache->DescribeFault(address) : std::string{};
+    };
+    g_bb_cache = this;
 }
 
 BufferCache::~BufferCache() {
     g_bb_cache = nullptr;
+    bda_pagetable_buffer.reset();
+    for (const auto mem : bda_pt_allocations) {
+        instance.GetDevice().freeMemory(mem);
+    }
+    bda_pt_allocations.clear();
     if (guard_memory) {
         instance.GetDevice().freeMemory(guard_memory);
     }
@@ -1614,6 +1652,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         .memoryTypeIndex = arena_memory_type_index,
     };
     auto alloc = instance.GetDevice().allocateMemory(alloc_info);
+    bool spilled = false;
     if (alloc.result == vk::Result::eErrorOutOfDeviceMemory && spill_memory_type_index != ~0u) {
         static std::atomic<bool> told{false};
         if (!told.exchange(true)) {
@@ -1624,6 +1663,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         alloc = instance.GetDevice().allocateMemory({.pNext = &addressable,
                                                     .allocationSize = alloc_info.allocationSize,
                                                     .memoryTypeIndex = spill_memory_type_index});
+        spilled = (alloc.result == vk::Result::eSuccess);
     }
     if (alloc.result != vk::Result::eSuccess) {
         // Out of room in system memory too. Leaving these pages unbound shows wrong pixels where the
@@ -1637,6 +1677,14 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         }
         return;
     }
+#if BB_NVTX
+    if (spilled) {
+        resident_bytes_spill.fetch_add(alloc_info.allocationSize, std::memory_order_relaxed);
+    } else {
+        resident_bytes_local.fetch_add(alloc_info.allocationSize, std::memory_order_relaxed);
+    }
+    resident_allocs.fetch_add(1, std::memory_order_relaxed);
+#endif
     const vk::DeviceMemory device_memory = *alloc;
     u8* mapped_base = nullptr;
     if (arena_host_visible) {
@@ -1711,7 +1759,66 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     }
 
     staging.Flush();
+    if (bda_pagetable_sparse) {
+        for (const auto& copy : copies) {
+            EnsureBdaPagetableResident(copy.dstOffset, copy.size);
+        }
+    }
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+}
+
+void BufferCache::EnsureBdaPagetableResident(u64 dst_offset, u64 size) {
+    if (!bda_pagetable_sparse || size == 0) {
+        return;
+    }
+    const u64 first_pt = dst_offset >> bda_pt_block_shift;
+    const u64 last_pt = std::min<u64>((dst_offset + size - 1) >> bda_pt_block_shift,
+                                      bda_pt_committed.size() - 1);
+    u64 b = first_pt;
+    while (b <= last_pt) {
+        if (bda_pt_committed[b]) {
+            ++b;
+            continue;
+        }
+        const u64 run_start = b;
+        while (b <= last_pt && !bda_pt_committed[b]) {
+            ++b;
+        }
+        const u64 run_bytes = (b - run_start) << bda_pt_block_shift;
+        const vk::MemoryAllocateFlagsInfo addressable = {
+            .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
+        };
+        auto alloc = instance.GetDevice().allocateMemory({
+            .pNext = &addressable,
+            .allocationSize = run_bytes,
+            .memoryTypeIndex = bda_pt_memory_type,
+        });
+        if (alloc.result == vk::Result::eErrorOutOfDeviceMemory && spill_memory_type_index != ~0u) {
+            alloc = instance.GetDevice().allocateMemory({
+                .pNext = &addressable,
+                .allocationSize = run_bytes,
+                .memoryTypeIndex = spill_memory_type_index,
+            });
+        }
+        if (alloc.result != vk::Result::eSuccess) {
+            LOG_WARNING(Render_Vulkan, "No memory for {} bytes of BDA page table", run_bytes);
+            return;
+        }
+        const vk::DeviceMemory mem = *alloc;
+        bda_pt_allocations.push_back(mem);
+        const u64 res_offset = run_start << bda_pt_block_shift;
+        BindsForArena(bda_pagetable_buffer.get())->binds.push_back(vk::SparseMemoryBind{
+            .resourceOffset = res_offset,
+            .size = run_bytes,
+            .memory = mem,
+            .memoryOffset = 0,
+        });
+        for (u64 k = run_start; k < b; ++k) {
+            bda_pt_committed[k] = 1;
+        }
+        bda_pt_resident_bytes.fetch_add(run_bytes, std::memory_order_relaxed);
+        runtime.FillBuffer(bda_pagetable_buffer.get(), res_offset, run_bytes, 0u);
+    }
 }
 
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
@@ -1958,5 +2065,42 @@ void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
 
     pending_binds.clear();
 }
+
+#if BB_NVTX
+void BufferCache::DumpVramSummary() const {
+    const u64 bda_bytes = bda_pagetable_buffer ? bda_pagetable_buffer->SizeBytes() : 0;
+    const u64 local_bytes = resident_bytes_local.load(std::memory_order_relaxed);
+    const u64 spill_bytes = resident_bytes_spill.load(std::memory_order_relaxed);
+    const u64 allocs = resident_allocs.load(std::memory_order_relaxed);
+    std::map<u64, u64> by_256mb;
+    u64 range_bytes = 0;
+    for (const auto& b : resident_ranges) {
+        const u64 start_addr = b.start << block_shift;
+        const u64 end_addr = b.end << block_shift;
+        range_bytes += (end_addr - start_addr);
+        u64 cur = start_addr;
+        while (cur < end_addr) {
+            const u64 bucket = cur & ~((256ull << 20) - 1);
+            const u64 next = std::min(end_addr, bucket + (256ull << 20));
+            by_256mb[bucket] += (next - cur);
+            cur = next;
+        }
+    }
+    std::printf("VRAM_REPORT BufferCache: block_size=%u KiB, bda_pagetable=%.1f/%.1f MiB%s, stream_buf=%.1f MiB, "
+                "resident_local=%.1f MiB (%llu allocs, ranges=%.1f MiB), resident_spill=%.1f MiB\n",
+                block_size >> 10,
+                (bda_pagetable_sparse ? bda_pt_resident_bytes.load(std::memory_order_relaxed) : bda_bytes) / 1048576.0,
+                bda_bytes / 1048576.0, bda_pagetable_sparse ? "(sparse)" : "(dense)",
+                double(STREAM_BUFFER_SIZE) / 1048576.0,
+                local_bytes / 1048576.0, (unsigned long long)allocs, range_bytes / 1048576.0,
+                spill_bytes / 1048576.0);
+    std::vector<std::pair<u64, u64>> buckets(by_256mb.begin(), by_256mb.end());
+    std::sort(buckets.begin(), buckets.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (size_t i = 0; i < buckets.size() && i < 12; ++i) {
+        std::printf("VRAM_REPORT   sparse_region 0x%010llx..+256M: %.1f MiB\n",
+                    (unsigned long long)buckets[i].first, buckets[i].second / 1048576.0);
+    }
+}
+#endif
 
 } // namespace VideoCore

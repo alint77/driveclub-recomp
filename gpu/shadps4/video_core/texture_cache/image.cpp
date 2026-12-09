@@ -160,6 +160,13 @@ UniqueImage::~UniqueImage() {
     Destroy();
 }
 
+#if BB_NVTX
+std::pair<u64, size_t> GetUniqueImagePoolStats() {
+    std::scoped_lock lk{pool_mutex};
+    return {pool_bytes, pool.size()};
+}
+#endif
+
 void UniqueImage::Destroy() {
     if (!image) {
         return;

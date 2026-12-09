@@ -80,6 +80,14 @@ public:
         return stream_buffer;
     }
 
+#if BB_NVTX
+    void DumpVramSummary() const;
+    u64 GetResidentLocalBytes() const noexcept {
+        return resident_bytes_local.load(std::memory_order_relaxed) +
+               bda_pt_resident_bytes.load(std::memory_order_relaxed);
+    }
+#endif
+
     /// bbport: whether the GPU wrote (or a download is under way for) any byte of the range: a guest read of
     /// other bytes on the same protected pages needs no download (BB_FAULT_EMULATE). Any thread, lock-free.
     [[nodiscard]] bool IsRangeGpuWritten(VAddr addr, u64 size) const {
@@ -250,6 +258,14 @@ private:
 
     std::unique_ptr<FaultManager> fault_manager;
     std::unique_ptr<Buffer> bda_pagetable_buffer;
+    bool bda_pagetable_sparse{false};
+    u64 bda_pt_block_size{};
+    u32 bda_pt_block_shift{};
+    u32 bda_pt_memory_type{};
+    std::vector<u8> bda_pt_committed;
+    std::vector<vk::DeviceMemory> bda_pt_allocations;
+    std::atomic<u64> bda_pt_resident_bytes{0};
+    void EnsureBdaPagetableResident(u64 dst_offset, u64 size);
 
     std::array<const Buffer*, MAX_ARENA_PAGES> address_space{};
     u64 arena_page_bits{MAX_ARENA_PAGE_BITS};
@@ -272,6 +288,11 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+#if BB_NVTX
+    std::atomic<u64> resident_bytes_local{0};
+    std::atomic<u64> resident_bytes_spill{0};
+    std::atomic<u64> resident_allocs{0};
+#endif
     // Direct-mapped cache of known-resident block indices (resident_ranges only grows).
     std::array<u64, 512> resident_block_cache{};
 

@@ -49,6 +49,9 @@ public:
 
     /// Releases idle memory.
     void TickFrame();
+#if BB_NVTX
+    void DumpVramSummary() const;
+#endif
 
 private:
     struct Block {
@@ -74,8 +77,8 @@ private:
                                      VideoCore::MemoryType type);
     StagingBufferRef RequestLarge(u64 size, VideoCore::MemoryType type, bool deferred);
 
-    void TrimRing(Ring& ring);
-    void TrimLarge(std::vector<LargeBuffer>& cache);
+    void TrimRing(Ring& ring, VideoCore::MemoryType type);
+    void TrimLarge(std::vector<LargeBuffer>& cache, VideoCore::MemoryType type);
 
     void PublishStats() const;
 
@@ -87,7 +90,9 @@ private:
     Scheduler& scheduler;
 
     std::array<Ring, NUM_TYPES> rings;
-    u64 keep_blocks = 0; ///< bbport: ring blocks never trimmed
+    u64 keep_blocks = 0; ///< bbport: host upload ring blocks never trimmed
+    u64 device_keep_blocks = 0; ///< bbport: device-local scratch ring blocks kept
+    bool vram_trim_opt = true; ///< bbport: BB_STAGING_VRAM_OPT (default 1)
     std::array<std::vector<LargeBuffer>, NUM_TYPES> large_caches;
     u64 frame = 0;
 };

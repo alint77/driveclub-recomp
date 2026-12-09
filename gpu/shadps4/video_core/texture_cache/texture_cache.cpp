@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <unordered_map>
+#include <unordered_set>
 #include <xxhash.h>
 
 #include "bbport_toggles.h"
@@ -32,6 +33,7 @@
 #include "video_core/texture_cache/texture_cache.h"
 #include "bbport_prompts.h"
 #include "video_core/texture_cache/tile_manager.h"
+#include <vk_mem_alloc.h>
 
 namespace VideoCore {
 namespace {
@@ -161,7 +163,13 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     trigger_gc_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);
 }
 
-TextureCache::~TextureCache() = default;
+TextureCache::~TextureCache() {
+#if BB_NVTX
+    if (const char* env = std::getenv("BB_VRAM_REPORT"); env && env[0] == '1') {
+        DumpVramReport("shutdown");
+    }
+#endif
+}
 
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
@@ -1683,7 +1691,175 @@ void TextureCache::RunGarbageCollector() {
 
     GarbageCollectImages();
     GarbageCollectSamplers();
+#if BB_NVTX
+    static const bool vram_report = [] {
+        const char* env = std::getenv("BB_VRAM_REPORT");
+        return env && env[0] == '1';
+    }();
+    if (vram_report) {
+        static auto last_report = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_report >= std::chrono::seconds(2)) {
+            last_report = now;
+            DumpVramReport("periodic");
+        }
+    }
+#endif
 }
+
+#if BB_NVTX
+void TextureCache::DumpVramReport(const char* tag) {
+    std::printf("================ VRAM_REPORT (%s, gc_tick=%llu) ================\n",
+                tag, (unsigned long long)gc_tick);
+    const auto& mem_props = instance.GetMemoryProperties();
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget_props{};
+    vk::PhysicalDeviceMemoryProperties2 props2{.pNext = &budget_props};
+    instance.GetPhysicalDevice().getMemoryProperties2(&props2);
+    VmaTotalStatistics vma_stats{};
+    vmaCalculateStatistics(instance.GetAllocator(), &vma_stats);
+    u64 driver_local_usage = 0;
+    u64 vma_local_alloc = 0;
+    u64 vma_local_block = 0;
+    for (u32 h = 0; h < mem_props.memoryHeapCount; ++h) {
+        const bool is_local = (mem_props.memoryHeaps[h].flags & vk::MemoryHeapFlagBits::eDeviceLocal) != vk::MemoryHeapFlags{};
+        const auto& hs = vma_stats.memoryHeap[h].statistics;
+        if (is_local) {
+            driver_local_usage += budget_props.heapUsage[h];
+            vma_local_alloc += hs.allocationBytes;
+            vma_local_block += hs.blockBytes;
+        }
+        std::printf("VRAM_REPORT Heap %u (%s, size=%.0f MiB): driver_usage=%.1f / budget=%.1f MiB | "
+                    "VMA allocs=%u alloc=%.1f MiB block=%.1f MiB frag_waste=%.1f MiB\n",
+                    h, is_local ? "DeviceLocal" : "Host",
+                    mem_props.memoryHeaps[h].size / 1048576.0,
+                    budget_props.heapUsage[h] / 1048576.0,
+                    budget_props.heapBudget[h] / 1048576.0,
+                    hs.allocationCount, hs.allocationBytes / 1048576.0,
+                    hs.blockBytes / 1048576.0,
+                    (hs.blockBytes - hs.allocationBytes) / 1048576.0);
+    }
+    buffer_cache.DumpVramSummary();
+    runtime.GetStagingPool().DumpVramSummary();
+    const auto [pool_bytes, pool_count] = GetUniqueImagePoolStats();
+    std::printf("VRAM_REPORT UniqueImagePool: %zu images, %.1f MiB\n", pool_count, pool_bytes / 1048576.0);
+    const u64 bc_local = buffer_cache.GetResidentLocalBytes();
+    const s64 non_vma_non_bc = static_cast<s64>(driver_local_usage) - static_cast<s64>(vma_local_block) - static_cast<s64>(bc_local);
+    std::printf("VRAM_REPORT DeviceLocal Summary: driver_total=%.1f MiB | VMA_blocks=%.1f MiB (alloc=%.1f, waste=%.1f) | "
+                "BufferCache_sparse=%.1f MiB | Residual(DLSS+Swapchain+Driver)=%.1f MiB\n",
+                driver_local_usage / 1048576.0, vma_local_block / 1048576.0, vma_local_alloc / 1048576.0,
+                (vma_local_block - vma_local_alloc) / 1048576.0, bc_local / 1048576.0,
+                non_vma_non_bc / 1048576.0);
+
+    std::scoped_lock lock{mutex};
+    std::unordered_set<VmaAllocation> seen_allocs;
+    u64 total_images = 0, unique_backings = 0;
+    u64 tex_vma_local = 0, tex_vma_host = 0, tex_guest = 0;
+    u64 tiled_gpu_bytes = 0, tiled_gpu_stale = 0, tiled_gpu_cnt = 0, tiled_gpu_stale_cnt = 0;
+    u64 lin_gpu_bytes = 0, lin_gpu_stale = 0;
+    u64 sampled_bytes = 0, sampled_stale = 0, sampled_cnt = 0, sampled_stale_cnt = 0;
+    u64 depth_bytes = 0, rt_bytes = 0, storage_bytes = 0;
+    u64 res_4k = 0, res_1080 = 0, res_half = 0, res_rain = 0, res_cube_arr = 0;
+    struct Group {
+        u64 vma_bytes = 0, guest_bytes = 0, count = 0, stale_count = 0, stale_bytes = 0;
+        u32 w = 0, h = 0, layers = 0, mips = 0;
+        int fmt = 0;
+        bool tiled = false, gpu_written = false, depth = false, storage = false, rt = false;
+    };
+    std::map<std::tuple<u32, u32, u32, u32, int, bool, bool>, Group> groups;
+    u64 extra_backings_bytes = 0, extra_backings_cnt = 0;
+    for (auto& img : slot_images) {
+        ++total_images;
+        if (!img.backing || !img.backing->image.allocation) continue;
+        for (const auto& b : img.backing_images) {
+            if (&b != img.backing && b.image.allocation && seen_allocs.insert(b.image.allocation).second) {
+                VmaAllocationInfo bai{};
+                vmaGetAllocationInfo(instance.GetAllocator(), b.image.allocation, &bai);
+                extra_backings_bytes += bai.size;
+                ++extra_backings_cnt;
+            }
+        }
+        VmaAllocation alloc = img.backing->image.allocation;
+        if (!seen_allocs.insert(alloc).second) continue;
+        ++unique_backings;
+        VmaAllocationInfo ai{};
+        vmaGetAllocationInfo(instance.GetAllocator(), alloc, &ai);
+        const u64 sz = ai.size;
+        const u32 heap = mem_props.memoryTypes[ai.memoryType].heapIndex;
+        const bool is_local = (mem_props.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) != vk::MemoryHeapFlags{};
+        if (is_local) tex_vma_local += sz;
+        else tex_vma_host += sz;
+        tex_guest += img.info.guest_size;
+        const bool tiled = img.info.IsTiled();
+        const bool gpu_written = img.SafeToDownload() || True(img.flags & ImageFlagBits::GpuModified);
+        const bool stale = (gc_tick > img.lru_touched_tick + 120);
+        if (gpu_written && tiled) {
+            tiled_gpu_bytes += sz;
+            ++tiled_gpu_cnt;
+            if (stale) { tiled_gpu_stale += sz; ++tiled_gpu_stale_cnt; }
+        } else if (gpu_written) {
+            lin_gpu_bytes += sz;
+            if (stale) lin_gpu_stale += sz;
+        } else {
+            sampled_bytes += sz;
+            ++sampled_cnt;
+            if (stale) { sampled_stale += sz; ++sampled_stale_cnt; }
+        }
+        const bool is_depth = img.info.props.is_depth;
+        const bool is_rt = bool(img.usage_flags & vk::ImageUsageFlagBits::eColorAttachment);
+        const bool is_storage = bool(img.usage_flags & vk::ImageUsageFlagBits::eStorage);
+        if (is_depth) depth_bytes += sz;
+        if (is_rt) rt_bytes += sz;
+        if (is_storage) storage_bytes += sz;
+        const u32 w = img.info.size.width, h = img.info.size.height;
+        const u32 layers = img.info.resources.layers, mips = img.info.resources.levels;
+        if (w == 4096 && h == 2048) res_rain += sz;
+        else if (w >= 2560 && h >= 1440) res_4k += sz;
+        else if (w == 1920 && h == 1080) res_1080 += sz;
+        else if (w == 960 && h == 540) res_half += sz;
+        if (layers > 1) res_cube_arr += sz;
+        auto& g = groups[{w, h, layers, mips, int(img.info.pixel_format), tiled, gpu_written}];
+        g.vma_bytes += sz;
+        g.guest_bytes += img.info.guest_size;
+        ++g.count;
+        if (stale) { ++g.stale_count; g.stale_bytes += sz; }
+        g.w = w; g.h = h; g.layers = layers; g.mips = mips;
+        g.fmt = int(img.info.pixel_format);
+        g.tiled = tiled; g.gpu_written = gpu_written;
+        g.depth |= is_depth; g.storage |= is_storage; g.rt |= is_rt;
+    }
+    std::printf("VRAM_REPORT TextureCache: slots=%llu unique_backings=%llu (extra_alt_backings=%llu / %.1f MiB) | VMA_local=%.1f MiB VMA_host=%.1f MiB (guest=%.1f MiB)\n",
+                (unsigned long long)total_images, (unsigned long long)unique_backings,
+                (unsigned long long)extra_backings_cnt, extra_backings_bytes / 1048576.0,
+                tex_vma_local / 1048576.0, tex_vma_host / 1048576.0, tex_guest / 1048576.0);
+    std::printf("VRAM_REPORT   by kind: Tiled+GpuWritten(UNFREEABLE)=%.1f MiB (%llu, stale>120t=%.1f MiB/%llu) | "
+                "Lin+GpuWritten=%.1f MiB (stale=%.1f) | Sampled=%.1f MiB (%llu, stale=%.1f MiB/%llu)\n",
+                tiled_gpu_bytes / 1048576.0, (unsigned long long)tiled_gpu_cnt,
+                tiled_gpu_stale / 1048576.0, (unsigned long long)tiled_gpu_stale_cnt,
+                lin_gpu_bytes / 1048576.0, lin_gpu_stale / 1048576.0,
+                sampled_bytes / 1048576.0, (unsigned long long)sampled_cnt,
+                sampled_stale / 1048576.0, (unsigned long long)sampled_stale_cnt);
+    std::printf("VRAM_REPORT   by usage: Depth=%.1f MiB | ColorRT=%.1f MiB | Storage=%.1f MiB\n",
+                depth_bytes / 1048576.0, rt_bytes / 1048576.0, storage_bytes / 1048576.0);
+    std::printf("VRAM_REPORT   by size: >=2560x1440=%.1f MiB | 1920x1080=%.1f MiB | 960x540=%.1f MiB | "
+                "4096x2048(rain)=%.1f MiB | layers>1(cube/arr)=%.1f MiB\n",
+                res_4k / 1048576.0, res_1080 / 1048576.0, res_half / 1048576.0,
+                res_rain / 1048576.0, res_cube_arr / 1048576.0);
+    std::vector<Group> sorted;
+    sorted.reserve(groups.size());
+    for (const auto& [k, v] : groups) sorted.push_back(v);
+    std::sort(sorted.begin(), sorted.end(), [](const Group& a, const Group& b) { return a.vma_bytes > b.vma_bytes; });
+    for (size_t i = 0; i < sorted.size() && i < 20; ++i) {
+        const auto& g = sorted[i];
+        std::printf("VRAM_REPORT   #%2zu: %3llu x %ux%u [L%u M%u] %-24s %s%s%s%s | VMA=%.1f MiB (stale=%.1f/%llu)\n",
+                    i + 1, (unsigned long long)g.count, g.w, g.h, g.layers, g.mips,
+                    vk::to_string(static_cast<vk::Format>(g.fmt)).c_str(),
+                    g.tiled ? "T" : "L", g.gpu_written ? "G" : "S",
+                    g.depth ? "D" : (g.rt ? "R" : ""), g.storage ? "W" : "",
+                    g.vma_bytes / 1048576.0, g.stale_bytes / 1048576.0, (unsigned long long)g.stale_count);
+    }
+    std::fflush(stdout);
+}
+#endif
 
 void TextureCache::TouchImage(const Image& image) {
     if (image.lru_touched_tick <= gc_tick && (gc_tick - image.lru_touched_tick) < 8) {

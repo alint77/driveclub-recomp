@@ -27,6 +27,10 @@ namespace {
 // upload ring keeps BB_STAGING_KEEP_MB (512) and is populated at startup.
 constexpr u64 RING_IDLE_FRAMES = 3000;
 constexpr u64 LARGE_IDLE_FRAMES = 3000;
+// bbport: DeviceLocal staging buffers sit in GPU VRAM (no Windows CPU zero-fault cost).
+// Trim them promptly once a track-load detile burst finishes instead of pinning ~900 MiB for 50s+.
+constexpr u64 DEVICE_RING_IDLE_FRAMES = 120;
+constexpr u64 DEVICE_LARGE_IDLE_FRAMES = 120;
 constexpr u64 PREWARM_BLOCKS = 8;
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
@@ -42,6 +46,10 @@ StagingBufferPool::StagingBufferPool(const Instance& instance_, Scheduler& sched
     : instance{instance_}, scheduler{scheduler_} {
     const char* env = std::getenv("BB_STAGING_KEEP_MB");
     keep_blocks = (env ? std::strtoull(env, nullptr, 10) : 512) * 1_MB / BLOCK_SIZE;
+    const char* vram_opt_env = std::getenv("BB_STAGING_VRAM_OPT");
+    vram_trim_opt = !(vram_opt_env && vram_opt_env[0] == '0');
+    const char* dev_keep_env = std::getenv("BB_STAGING_VRAM_KEEP_MB");
+    device_keep_blocks = (dev_keep_env ? std::strtoull(dev_keep_env, nullptr, 10) : 32) * 1_MB / BLOCK_SIZE;
     Ring& ring = rings[u32(MemoryType::HostUncached)];
     for (u64 i = 0; i < PREWARM_BLOCKS; ++i) {
         auto& block = ring.blocks.emplace_back(Block{
@@ -168,23 +176,26 @@ void StagingBufferPool::FreeDeferred(const StagingBufferRef& ref) {
 
 void StagingBufferPool::TickFrame() {
     ++frame;
-    for (Ring& ring : rings) {
-        TrimRing(ring);
+    for (size_t i = 0; i < NUM_TYPES; ++i) {
+        TrimRing(rings[i], static_cast<MemoryType>(i));
     }
     {
         std::scoped_lock lk{large_mutex};
-        for (auto& cache : large_caches) {
-            TrimLarge(cache);
+        for (size_t i = 0; i < NUM_TYPES; ++i) {
+            TrimLarge(large_caches[i], static_cast<MemoryType>(i));
         }
     }
     PublishStats();
 }
 
-void StagingBufferPool::TrimRing(Ring& ring) {
+void StagingBufferPool::TrimRing(Ring& ring, MemoryType type) {
+    const bool is_device = vram_trim_opt && type == MemoryType::DeviceLocal;
+    const u64 min_keep = is_device ? device_keep_blocks : keep_blocks;
+    const u64 idle_limit = is_device ? DEVICE_RING_IDLE_FRAMES : RING_IDLE_FRAMES;
     auto& blocks = ring.blocks;
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
-        if (blocks.size() <= keep_blocks || frame - block.last_used_frame < RING_IDLE_FRAMES ||
+        if (blocks.size() <= min_keep || frame - block.last_used_frame < idle_limit ||
             !scheduler.IsFree(block.buffer->LastTick())) {
             continue;
         }
@@ -194,15 +205,31 @@ void StagingBufferPool::TrimRing(Ring& ring) {
         } else if (i == ring.current) {
             ring.current = 0;
         }
+        // bbport: pace VRAM frees to 1 block/frame to avoid a WDDM decommit hitch when
+        // a 20+ block loading burst expires all at once.
+        if (is_device) {
+            break;
+        }
     }
     if (ring.current >= blocks.size()) {
         ring.current = 0;
     }
 }
 
-void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
-    std::erase_if(cache, [this](const LargeBuffer& entry) {
-        return !entry.held && frame - entry.last_used_frame >= LARGE_IDLE_FRAMES &&
+void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache, MemoryType type) {
+    const bool is_device = vram_trim_opt && type == MemoryType::DeviceLocal;
+    const u64 idle_limit = is_device ? DEVICE_LARGE_IDLE_FRAMES : LARGE_IDLE_FRAMES;
+    if (is_device) {
+        for (auto it = cache.begin(); it != cache.end(); ++it) {
+            if (!it->held && frame - it->last_used_frame >= idle_limit && scheduler.IsFree(it->tick)) {
+                cache.erase(it);
+                break; // 1 large VRAM buffer/frame to avoid WDDM decommit spikes
+            }
+        }
+        return;
+    }
+    std::erase_if(cache, [this, idle_limit](const LargeBuffer& entry) {
+        return !entry.held && frame - entry.last_used_frame >= idle_limit &&
                scheduler.IsFree(entry.tick);
     });
 }
@@ -232,5 +259,30 @@ void StagingBufferPool::PublishStats() const {
     }
     GpuMemoryViewer::Publish(std::move(group));
 }
+
+#if BB_NVTX
+void StagingBufferPool::DumpVramSummary() const {
+    static constexpr std::array<const char*, NUM_TYPES> names = {"DeviceLocal", "HostUncached", "HostCached"};
+    for (size_t i = 0; i < NUM_TYPES; ++i) {
+        u64 ring_bytes = 0, large_bytes = 0;
+        size_t large_cnt = 0;
+        for (const Block& block : rings[i].blocks) {
+            ring_bytes += block.buffer->SizeBytes();
+        }
+        {
+            std::scoped_lock lk{large_mutex};
+            large_cnt = large_caches[i].size();
+            for (const LargeBuffer& entry : large_caches[i]) {
+                large_bytes += entry.buffer->SizeBytes();
+            }
+        }
+        if (ring_bytes || large_bytes) {
+            std::printf("VRAM_REPORT StagingPool[%s]: ring=%zu blocks (%.1f MiB), large=%zu bufs (%.1f MiB), total=%.1f MiB\n",
+                        names[i], rings[i].blocks.size(), ring_bytes / 1048576.0,
+                        large_cnt, large_bytes / 1048576.0, (ring_bytes + large_bytes) / 1048576.0);
+        }
+    }
+}
+#endif
 
 } // namespace Vulkan

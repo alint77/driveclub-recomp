@@ -837,12 +837,26 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
                                 src->info.resources.levels == 1 && dst->info.resources.levels == 1 &&
                                 src->info.resources.layers == dst->info.resources.layers;
         static constexpr size_t COPY_BUFFER_SIZE = 128_MB;
+        static const bool staging_vram_opt = [] {
+            const char* env = std::getenv("BB_STAGING_VRAM_OPT");
+            return !(env && env[0] == '0');
+        }();
         const u64 depth_bytes = u64(src->info.size.width) * src->info.size.height * src->info.size.depth *
                                 src->info.resources.layers * 4;
         if (src->info.num_samples == 1 && dst->info.num_samples == 1 && same_shape &&
             float32(src->info.pixel_format) && float32(dst->info.pixel_format) &&
             depth_bytes <= COPY_BUFFER_SIZE) {
-            const auto copy_ref = staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
+            u64 req_bytes = COPY_BUFFER_SIZE;
+            if (staging_vram_opt) {
+                const vk::BufferImageCopy probe{
+                    .imageSubresource = {.aspectMask = src->aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                                         .mipLevel = 0u, .baseArrayLayer = 0u,
+                                         .layerCount = src->info.resources.layers},
+                    .imageExtent = {src->info.size.width, src->info.size.height, src->info.size.depth},
+                };
+                req_bytes = std::max<u64>(depth_bytes, BufferImageCopySize(probe, src->info.pixel_format));
+            }
+            const auto copy_ref = staging_pool.Request(req_bytes, VideoCore::MemoryType::DeviceLocal);
             CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
             return true;
         }
@@ -886,8 +900,23 @@ bool Runtime::CopyColorAndDepth(VideoCore::Image* src, VideoCore::Image* dst) {
         } else {
             // Perform depth from/to color copy using the intermediate copy buffer.
             static constexpr size_t COPY_BUFFER_SIZE = 128_MB;
+            static const bool staging_vram_opt = [] {
+                const char* env = std::getenv("BB_STAGING_VRAM_OPT");
+                return !(env && env[0] == '0');
+            }();
+            u64 req_bytes = COPY_BUFFER_SIZE;
+            if (staging_vram_opt) {
+                const u32 num_layers = std::min(src->info.resources.layers, dst->info.resources.layers);
+                const vk::BufferImageCopy probe{
+                    .imageSubresource = {.aspectMask = src->aspect_mask & ~vk::ImageAspectFlagBits::eStencil,
+                                         .mipLevel = 0u, .baseArrayLayer = 0u, .layerCount = num_layers},
+                    .imageExtent = {src->info.size.width, src->info.size.height, src->info.size.depth},
+                };
+                req_bytes = std::max<u64>(BufferImageCopySize(probe, src->info.pixel_format),
+                                          BufferImageCopySize(probe, dst->info.pixel_format));
+            }
             const auto copy_ref =
-                staging_pool.Request(COPY_BUFFER_SIZE, VideoCore::MemoryType::DeviceLocal);
+                staging_pool.Request(req_bytes, VideoCore::MemoryType::DeviceLocal);
             CopyImageWithBuffer(src, dst, copy_ref.buffer, copy_ref.offset);
             return true;
         }

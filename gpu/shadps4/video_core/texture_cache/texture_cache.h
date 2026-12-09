@@ -334,6 +334,9 @@ public:
 
     /// Runs the garbage collector.
     void RunGarbageCollector();
+#if BB_NVTX
+    void DumpVramReport(const char* tag);
+#endif
 
     template <typename Func>
     void ForEachImageInRegion(VAddr cpu_addr, size_t size, Func&& func) {
