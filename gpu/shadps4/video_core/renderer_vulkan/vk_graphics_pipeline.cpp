@@ -14,6 +14,8 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
+extern "C" void bb_shader_stats_write(const char* line);
+
 namespace Vulkan {
 
 using Shader::Backend::SPIRV::AuxShaderType;
@@ -442,8 +444,11 @@ GraphicsPipeline::GraphicsPipeline(
     // In practice, we use dynamic state for all of it.
     constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
 
+    const bool capture_stats = instance.IsPipelineExecutablePropertiesSupported();
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
         .pNext = &pipeline_rendering_ci,
+        .flags = capture_stats ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR
+                               : vk::PipelineCreateFlags{},
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -475,6 +480,47 @@ GraphicsPipeline::GraphicsPipeline(
     }
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+    if (capture_stats) {
+        const auto* vs = stages[u32(Shader::SwStage::Vertex)];
+        const auto* ps = stages[u32(Shader::SwStage::Fragment)];
+        const auto props_res = device.getPipelineExecutablePropertiesKHR({.pipeline = *pipeline});
+        if (props_res.result == vk::Result::eSuccess) {
+            std::string json = fmt::format(
+                "{{\"kind\":\"gfx\",\"vs\":\"{:016x}\",\"ps\":\"{:016x}\",\"execs\":[",
+                vs ? vs->pgm_hash : 0ull, ps ? ps->pgm_hash : 0ull);
+            for (u32 ei = 0; ei < props_res.value.size(); ++ei) {
+                const auto& ep = props_res.value[ei];
+                if (ei) json += ',';
+                json += fmt::format("{{\"name\":\"{}\",\"stages\":{},\"sg\":{},\"stats\":{{",
+                                    ep.name.data(), static_cast<u32>(ep.stages), ep.subgroupSize);
+                const auto st_res = device.getPipelineExecutableStatisticsKHR(
+                    {.pipeline = *pipeline, .executableIndex = ei});
+                if (st_res.result == vk::Result::eSuccess) {
+                    for (u32 si = 0; si < st_res.value.size(); ++si) {
+                        const auto& s = st_res.value[si];
+                        if (si) json += ',';
+                        switch (s.format) {
+                        case vk::PipelineExecutableStatisticFormatKHR::eBool32:
+                            json += fmt::format("\"{}\":{}", s.name.data(), s.value.b32 ? 1 : 0);
+                            break;
+                        case vk::PipelineExecutableStatisticFormatKHR::eInt64:
+                            json += fmt::format("\"{}\":{}", s.name.data(), s.value.i64);
+                            break;
+                        case vk::PipelineExecutableStatisticFormatKHR::eUint64:
+                            json += fmt::format("\"{}\":{}", s.name.data(), s.value.u64);
+                            break;
+                        case vk::PipelineExecutableStatisticFormatKHR::eFloat64:
+                            json += fmt::format("\"{}\":{:.6g}", s.name.data(), s.value.f64);
+                            break;
+                        }
+                    }
+                }
+                json += "}}";
+            }
+            json += "]}";
+            bb_shader_stats_write(json.c_str());
+        }
+    }
 }
 
 GraphicsPipeline::~GraphicsPipeline() = default;

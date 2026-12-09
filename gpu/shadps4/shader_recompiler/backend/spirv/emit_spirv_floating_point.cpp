@@ -76,12 +76,30 @@ Id EmitFPMin64(EmitContext& ctx, Id a, Id b) {
     return NanSafeMinMax() ? ctx.OpNMin(ctx.F64[1], a, b) : ctx.OpFMin(ctx.F64[1], a, b);
 }
 
+// bbport: BB_FAST_FP_MODE=1/2 allows OpFClamp/OpFMin/OpFMax in saturate and tri-min/max
+// on Fragment/Compute (or all stages when =2) so Turing folds .SAT and native FMNMX.
+static bool FastFpStage(const EmitContext& ctx) {
+    static const int fast_fp_mode = [] {
+        const char* env = std::getenv("BB_FAST_FP_MODE");
+        return env ? std::atoi(env) : 1;
+    }();
+    return fast_fp_mode >= 2 ||
+           (fast_fp_mode == 1 &&
+            (ctx.sw_stage == SwStage::Fragment || ctx.sw_stage == SwStage::Compute));
+}
+
 // GCN min/max/clamp return the other operand when one is NaN; OpFMin/OpFMax/OpFClamp leave that undefined.
 Id EmitFPMinTri32(EmitContext& ctx, Id a, Id b, Id c) {
+    if (!NanSafeMinMax() && FastFpStage(ctx)) {
+        return ctx.OpFMin(ctx.F32[1], a, ctx.OpFMin(ctx.F32[1], b, c));
+    }
     return ctx.OpNMin(ctx.F32[1], a, ctx.OpNMin(ctx.F32[1], b, c));
 }
 
 Id EmitFPMaxTri32(EmitContext& ctx, Id a, Id b, Id c) {
+    if (!NanSafeMinMax() && FastFpStage(ctx)) {
+        return ctx.OpFMax(ctx.F32[1], a, ctx.OpFMax(ctx.F32[1], b, c));
+    }
     return ctx.OpNMax(ctx.F32[1], a, ctx.OpNMax(ctx.F32[1], b, c));
 }
 
@@ -166,6 +184,9 @@ Id EmitFPSqrt(EmitContext& ctx, Id value) {
 Id EmitFPSaturate32(EmitContext& ctx, Id value) {
     const Id zero{ctx.ConstF32(f32{0.0})};
     const Id one{ctx.ConstF32(f32{1.0})};
+    if (!NanSafeMinMax() && FastFpStage(ctx)) {
+        return ctx.OpFClamp(ctx.F32[1], value, zero, one);
+    }
     return ctx.OpNMin(ctx.F32[1], ctx.OpNMax(ctx.F32[1], value, zero), one);
 }
 

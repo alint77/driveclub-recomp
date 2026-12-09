@@ -335,6 +335,7 @@ private:
     bool FilterDraw();
     bool FilterDrawPasses() const;
     void FlushLongBatch();
+    void FlushPendingBatch();
     void CaptureHdrHudless(VideoCore::ImageId display, VAddr address);
     void InvalidateHdrHudless(VAddr address);
     u32 batch_draws{};

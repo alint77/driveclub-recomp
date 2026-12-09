@@ -8,6 +8,8 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
+extern "C" void bb_shader_stats_write(const char* line);
+
 namespace Vulkan {
 
 ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
@@ -104,7 +106,10 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     pipeline_layout = std::move(layout);
     SetObjectName(device, *pipeline_layout, "Compute PipelineLayout {}", debug_str);
 
+    const bool capture_stats = instance.IsPipelineExecutablePropertiesSupported();
     const vk::ComputePipelineCreateInfo compute_pipeline_ci = {
+        .flags = capture_stats ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR
+                               : vk::PipelineCreateFlags{},
         .stage = shader_ci,
         .layout = *pipeline_layout,
     };
@@ -122,6 +127,45 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Compute Pipeline {}", debug_str);
+    if (capture_stats) {
+        const auto props_res = device.getPipelineExecutablePropertiesKHR({.pipeline = *pipeline});
+        if (props_res.result == vk::Result::eSuccess) {
+            std::string json = fmt::format(
+                "{{\"kind\":\"cs\",\"cs\":\"{:016x}\",\"execs\":[",
+                info->pgm_hash);
+            for (u32 ei = 0; ei < props_res.value.size(); ++ei) {
+                const auto& ep = props_res.value[ei];
+                if (ei) json += ',';
+                json += fmt::format("{{\"name\":\"{}\",\"stages\":{},\"sg\":{},\"stats\":{{",
+                                    ep.name.data(), static_cast<u32>(ep.stages), ep.subgroupSize);
+                const auto st_res = device.getPipelineExecutableStatisticsKHR(
+                    {.pipeline = *pipeline, .executableIndex = ei});
+                if (st_res.result == vk::Result::eSuccess) {
+                    for (u32 si = 0; si < st_res.value.size(); ++si) {
+                        const auto& s = st_res.value[si];
+                        if (si) json += ',';
+                        switch (s.format) {
+                        case vk::PipelineExecutableStatisticFormatKHR::eBool32:
+                            json += fmt::format("\"{}\":{}", s.name.data(), s.value.b32 ? 1 : 0);
+                            break;
+                        case vk::PipelineExecutableStatisticFormatKHR::eInt64:
+                            json += fmt::format("\"{}\":{}", s.name.data(), s.value.i64);
+                            break;
+                        case vk::PipelineExecutableStatisticFormatKHR::eUint64:
+                            json += fmt::format("\"{}\":{}", s.name.data(), s.value.u64);
+                            break;
+                        case vk::PipelineExecutableStatisticFormatKHR::eFloat64:
+                            json += fmt::format("\"{}\":{:.6g}", s.name.data(), s.value.f64);
+                            break;
+                        }
+                    }
+                }
+                json += "}}";
+            }
+            json += "]}";
+            bb_shader_stats_write(json.c_str());
+        }
+    }
 }
 
 ComputePipeline::~ComputePipeline() = default;

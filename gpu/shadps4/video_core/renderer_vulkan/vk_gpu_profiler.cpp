@@ -2,17 +2,38 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
+
+extern "C" void bb_shader_stats_write(const char* line) {
+    static std::mutex mu;
+    static FILE* fp = []() -> FILE* {
+        const char* env = std::getenv("BB_SHADER_STATS");
+        if (!env || env[0] == '\0' || env[0] == '0') {
+            return nullptr;
+        }
+        const char* path = (env[0] == '1' && env[1] == '\0') ? "shader_stats.jsonl" : env;
+        return std::fopen(path, "wb");
+    }();
+    if (!fp) {
+        return;
+    }
+    std::scoped_lock lk{mu};
+    std::fputs(line, fp);
+    std::fputc('\n', fp);
+    std::fflush(fp);
+}
 
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
-#if BB_DIAGNOSTICS
+#if BB_DIAGNOSTICS || BB_NVTX
 namespace Vulkan {
 
 void GpuProfiler::Init(const Instance& instance, Scheduler& scheduler) {
-    const char* env = BB_DIAGNOSTIC_ENV("BB_GPU_PROFILE");
+    const char* env = std::getenv("BB_GPU_PROFILE");
     if (!env || env[0] != '1' || instance_ptr) {
         return;
     }
@@ -121,7 +142,7 @@ void GpuProfiler::Print() {
     }
     std::printf("GPU profile: %.2f ms/frame over %llu frames, %zu labels\n", sum / frames,
                 static_cast<unsigned long long>(frames), sorted.size());
-    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 30); ++i) {
+    for (size_t i = 0; i < std::min<size_t>(sorted.size(), 50); ++i) {
         const auto& [key, total] = sorted[i];
         std::printf("  %6.3f ms/frame %5.1f/frame  %s\n", total.ms / frames,
                     double(total.segments) / frames, described[key].c_str());

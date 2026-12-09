@@ -493,6 +493,24 @@ bool Instance::CreateDevice() {
     }
     const bool calibrated_timestamps =
         TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
+    {
+        const char* stats_env = std::getenv("BB_SHADER_STATS");
+        if (stats_env && stats_env[0] != '\0' && stats_env[0] != '0') {
+            pipeline_executable_properties =
+                add_extension(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+            if (pipeline_executable_properties) {
+                vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR pep_feat{};
+                vk::PhysicalDeviceFeatures2 query{.pNext = &pep_feat};
+                physical_device.getFeatures2(&query);
+                pipeline_executable_properties = pep_feat.pipelineExecutableInfo;
+                if (!pipeline_executable_properties) {
+                    enabled_extensions.pop_back();
+                }
+            }
+            std::printf("GPU: VK_KHR_pipeline_executable_properties %s\n",
+                        pipeline_executable_properties ? "enabled" : "unavailable");
+        }
+    }
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
@@ -742,6 +760,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceAntiLagFeaturesAMD{
             .antiLag = true,
         },
+        vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR{
+            .pipelineExecutableInfo = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -807,6 +828,9 @@ bool Instance::CreateDevice() {
     }
     if (!anti_lag) {
         device_chain.unlink<vk::PhysicalDeviceAntiLagFeaturesAMD>();
+    }
+    if (!pipeline_executable_properties) {
+        device_chain.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
     }
 
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());

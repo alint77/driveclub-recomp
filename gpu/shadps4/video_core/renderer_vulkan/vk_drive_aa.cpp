@@ -19,6 +19,8 @@
 #include "video_core/host_shaders/drive_aa_copy_comp.h"
 #include "video_core/host_shaders/drive_aa_sharpen_comp.h"
 #include "video_core/host_shaders/drive_aa_sharpen_hdr11_comp.h"
+#include "video_core/host_shaders/drive_aa_sharpen_fast_comp.h"
+#include "video_core/host_shaders/drive_aa_sharpen_hdr11_fast_comp.h"
 #include "video_core/host_shaders/dc_motion_comp.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
@@ -597,25 +599,108 @@ void DriveAA::CreatePipeline() {
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &sharpen_range,
     }));
+    const auto log_pep = [&](const char* name, vk::Pipeline pipe) {
+        if (!instance.IsPipelineExecutablePropertiesSupported()) {
+            return;
+        }
+        const auto exs = Check(device.getPipelineExecutablePropertiesKHR({.pipeline = pipe}));
+        for (u32 i = 0; i < exs.size(); ++i) {
+            const auto stats = Check(device.getPipelineExecutableStatisticsKHR(
+                {.pipeline = pipe, .executableIndex = i}));
+            std::printf("DRIVE_AA_PEP %s [%s] sg=%u:", name, exs[i].name.data(),
+                        exs[i].subgroupSize);
+            for (const auto& st : stats) {
+                if (st.format == vk::PipelineExecutableStatisticFormatKHR::eUint64) {
+                    std::printf(" %s=%llu", st.name.data(),
+                                static_cast<unsigned long long>(st.value.u64));
+                } else if (st.format == vk::PipelineExecutableStatisticFormatKHR::eInt64) {
+                    std::printf(" %s=%lld", st.name.data(),
+                                static_cast<long long>(st.value.i64));
+                }
+            }
+            std::printf("\n");
+        }
+    };
+    const vk::PipelineCreateFlags pep_flags =
+        instance.IsPipelineExecutablePropertiesSupported()
+            ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR
+            : vk::PipelineCreateFlags{};
     const auto sharpen_module = CompileSPV(DRIVE_AA_SHARPEN_COMP, device);
     sharpen_pipeline = Check(device.createComputePipelineUnique(
         {}, vk::ComputePipelineCreateInfo{
+                .flags = pep_flags,
                 .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
                           .module = sharpen_module,
                           .pName = "main"},
                 .layout = *sharpen_pipeline_layout,
             }));
     device.destroyShaderModule(sharpen_module);
+    log_pep("sharpen_8x8", *sharpen_pipeline);
 
     const auto sharpen_hdr11_module = CompileSPV(DRIVE_AA_SHARPEN_HDR11_COMP, device);
     sharpen_hdr11_pipeline = Check(device.createComputePipelineUnique(
         {}, vk::ComputePipelineCreateInfo{
+                .flags = pep_flags,
                 .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
                           .module = sharpen_hdr11_module,
                           .pName = "main"},
                 .layout = *sharpen_pipeline_layout,
             }));
     device.destroyShaderModule(sharpen_hdr11_module);
+
+    const std::array<vk::DescriptorSetLayoutBinding, 4> sharpen_fast_bindings = {{
+        {.binding = 0,
+         .descriptorType = vk::DescriptorType::eSampledImage,
+         .descriptorCount = 1,
+         .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        {.binding = 1,
+         .descriptorType = vk::DescriptorType::eStorageImage,
+         .descriptorCount = 1,
+         .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        {.binding = 2,
+         .descriptorType = vk::DescriptorType::eSampledImage,
+         .descriptorCount = 1,
+         .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        {.binding = 3,
+         .descriptorType = vk::DescriptorType::eSampledImage,
+         .descriptorCount = 1,
+         .stageFlags = vk::ShaderStageFlagBits::eCompute},
+    }};
+    sharpen_fast_desc_layout = Check(device.createDescriptorSetLayoutUnique({
+        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .bindingCount = static_cast<u32>(sharpen_fast_bindings.size()),
+        .pBindings = sharpen_fast_bindings.data(),
+    }));
+    sharpen_fast_pipeline_layout = Check(device.createPipelineLayoutUnique({
+        .setLayoutCount = 1,
+        .pSetLayouts = &*sharpen_fast_desc_layout,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &sharpen_range,
+    }));
+    if (instance.IsShaderFloat16Enabled()) {
+        const auto sharpen_fast_module = CompileSPV(DRIVE_AA_SHARPEN_FAST_COMP, device);
+        sharpen_fast_pipeline = Check(device.createComputePipelineUnique(
+            {}, vk::ComputePipelineCreateInfo{
+                    .flags = pep_flags,
+                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                              .module = sharpen_fast_module,
+                              .pName = "main"},
+                    .layout = *sharpen_fast_pipeline_layout,
+                }));
+        device.destroyShaderModule(sharpen_fast_module);
+        log_pep("sharpen_fast_16x16", *sharpen_fast_pipeline);
+
+        const auto sharpen_hdr11_fast_module = CompileSPV(DRIVE_AA_SHARPEN_HDR11_FAST_COMP, device);
+        sharpen_hdr11_fast_pipeline = Check(device.createComputePipelineUnique(
+            {}, vk::ComputePipelineCreateInfo{
+                    .flags = pep_flags,
+                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute,
+                              .module = sharpen_hdr11_fast_module,
+                              .pName = "main"},
+                    .layout = *sharpen_fast_pipeline_layout,
+                }));
+        device.destroyShaderModule(sharpen_hdr11_fast_module);
+    }
 
     const std::array<vk::DescriptorSetLayoutBinding, 6> dc_bindings = {{
         {.binding = 0,
@@ -1401,10 +1486,18 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             .imageView = gbuffer_view ? gbuffer_view : color_view,
             .imageLayout = vk::ImageLayout::eGeneral,
         };
+        static const bool sharpen_fast_env = [] {
+            const char* env = std::getenv("BB_SHARPEN_FAST");
+            return !env || env[0] != '0';
+        }();
+        const bool sharpen_fast =
+            sharpen_fast_env && sharpen_fast_pipeline && w <= ow && h <= oh &&
+            (!fused_direct_output || sharpen_hdr11_fast_pipeline);
         const std::array<vk::WriteDescriptorSet, 4> writes = {{
             {.dstBinding = 0,
              .descriptorCount = 1,
-             .descriptorType = vk::DescriptorType::eStorageImage,
+             .descriptorType = sharpen_fast ? vk::DescriptorType::eSampledImage
+                                            : vk::DescriptorType::eStorageImage,
              .pImageInfo = &raw_info},
             {.dstBinding = 1,
              .descriptorCount = 1,
@@ -1431,12 +1524,24 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
             .jitter_x = frame_jitter[0],
             .jitter_y = frame_jitter[1],
         };
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute,
-                            fused_direct_output ? *sharpen_hdr11_pipeline : *sharpen_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *sharpen_pipeline_layout, 0, writes);
-        cmdbuf.pushConstants(*sharpen_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
-                             sizeof(sharpen_push), &sharpen_push);
-        cmdbuf.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
+        if (sharpen_fast) {
+            cmdbuf.bindPipeline(
+                vk::PipelineBindPoint::eCompute,
+                fused_direct_output ? *sharpen_hdr11_fast_pipeline : *sharpen_fast_pipeline);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
+                                        *sharpen_fast_pipeline_layout, 0, writes);
+            cmdbuf.pushConstants(*sharpen_fast_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                                 sizeof(sharpen_push), &sharpen_push);
+            cmdbuf.dispatch((ow + 15) / 16, (oh + 15) / 16, 1);
+        } else {
+            cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute,
+                                fused_direct_output ? *sharpen_hdr11_pipeline : *sharpen_pipeline);
+            cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *sharpen_pipeline_layout, 0,
+                                        writes);
+            cmdbuf.pushConstants(*sharpen_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                                 sizeof(sharpen_push), &sharpen_push);
+            cmdbuf.dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
+        }
         if (fused_direct_output) {
             const vk::MemoryBarrier2 done{
                 .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
@@ -1464,14 +1569,17 @@ void DriveAA::Reconstruct(VideoCore::ImageId color_id, VideoCore::ImageId depth_
     if (upscale) {
         // The pass scaling the game's picture into its display buffer samples the upscaled one
         // instead (by UV, so the size does not matter); what reads the picture by pixel keeps
-        // the game's.
-        const vk::MemoryBarrier2 ready_to_read{
-            .srcStageMask = all,
-            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
-            .dstStageMask = all,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
-        };
-        cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &ready_to_read});
+        // the game's. When dlss_sanitize already emitted the result_image barrier above and neural
+        // rendering did not touch result_image, skip the redundant full-pipeline barrier.
+        if (!dlss_sanitize || neural_on) {
+            const vk::MemoryBarrier2 ready_to_read{
+                .srcStageMask = all,
+                .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+                .dstStageMask = all,
+                .dstAccessMask = vk::AccessFlagBits2::eShaderRead,
+            };
+            cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &ready_to_read});
+        }
         redirect_id = color_id;
         redirect_valid = true;
         return;

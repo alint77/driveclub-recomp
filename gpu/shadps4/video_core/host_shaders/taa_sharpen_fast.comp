@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Fast FP16 16x16 tiled RCAS + DLSS sanitizer/anti-firefly pass (Turing+ sm_75 optimized).
+// Key optimizations:
+// 1. Native FP16 (f16vec4) LDS + packed FP16x2 arithmetic (2x rate, half registers, 0 pack/unpack).
+// 2. 16x16 workgroup with 2D-coalesced tile loads (0 integer divisions) cuts 2px-halo overfetch
+//    on resolved_tex from 2.25x to 1.56x and reads via texture2D (TLD) instead of storage imageLoad.
+// 3. Cooperative 2D LDS tiling of input_color_tex + gbuffer_tex for BOTH native AA and upscaling
+//    (cuts 1440p DLSS Q input+gbuffer fetches from 8/px -> 0.56/px, sanitizes once).
+// 4. Register-lifetime scheduling: computes input_ceiling first, folds outer 8 neighbors into
+//    firefly_ceiling immediately so peak registers stay low for full SM occupancy.
+// 5. Inlined FP16 RCAS using registers already loaded (0 extra LDS reads, fast FP16 RCP).
+#version 450
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform texture2D resolved_tex;
+#ifdef HDR11_OUTPUT
+layout(binding = 1, r11f_g11f_b10f) uniform writeonly image2D result_img;
+#else
+layout(binding = 1, rgba16f) uniform writeonly image2D result_img;
+#endif
+layout(binding = 2) uniform texture2D input_color_tex;
+layout(binding = 3) uniform texture2D gbuffer_tex;
+
+layout(push_constant) uniform Params {
+    float strength;
+    float pad;
+    vec2 jitter;
+};
+
+const vec3 max_float_f32 = vec3(128.0);
+const f16vec3 max_float_h = f16vec3(128.0hf);
+const float16_t kRcasLimit = float16_t(0.25 - (1.0 / 16.0));
+
+// 20x21x8B = 3360B + 18x19x8B = 2736B = 6096B total (<6 KB -> 4 WGs/SM = 100% occupancy).
+shared f16vec4 s_raw[20][21];
+shared f16vec4 s_in[18][19];
+
+f16vec3 sanitizeColorH(vec3 c) {
+    if (any(isnan(c)) || any(isinf(c))) {
+        return f16vec3(0.0hf);
+    }
+    return f16vec3(clamp(c, vec3(0.0), max_float_f32));
+}
+
+void loadInputTexel(uint tx, uint ty, ivec2 in_min, ivec2 in_max_coord) {
+    ivec2 sp = clamp(in_min + ivec2(int(tx), int(ty)), ivec2(0), in_max_coord);
+    f16vec3 ic = sanitizeColorH(texelFetch(input_color_tex, sp, 0).rgb);
+    uint obj = uint(texelFetch(gbuffer_tex, sp, 0).a * 255.0 + 0.5) & 63u;
+    s_in[ty][tx] = f16vec4(ic, float16_t(obj));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 out_size_i = imageSize(result_img);
+    float amount = clamp(strength, 0.0, 2.0);
+
+    ivec2 tile_base = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(2);
+    ivec2 raw_max = textureSize(resolved_tex, 0) - ivec2(1);
+    ivec2 in_size_i = textureSize(input_color_tex, 0);
+    ivec2 in_max_coord = in_size_i - ivec2(1);
+    bool same_res = (in_size_i == out_size_i);
+
+    uint lx_u = gl_LocalInvocationID.x;
+    uint ly_u = gl_LocalInvocationID.y;
+    uint lid = (ly_u << 4) | lx_u;
+
+    // 1. 2D-coalesced cooperative load of 20x20 DLSS tile (at most 2 loads/thread, 0 integer divides).
+    {
+        ivec2 sp = clamp(tile_base + ivec2(int(lx_u), int(ly_u)), ivec2(0), raw_max);
+        s_raw[ly_u][lx_u] = f16vec4(sanitizeColorH(texelFetch(resolved_tex, sp, 0).rgb), 0.0hf);
+    }
+    if (lid < 144u) {
+        uint tx, ty;
+        if (lid < 64u) {
+            tx = 16u + (lid & 3u);
+            ty = lid >> 2;
+        } else if (lid < 128u) {
+            uint k = lid - 64u;
+            tx = k & 15u;
+            ty = 16u + (k >> 4);
+        } else {
+            uint k = lid - 128u;
+            tx = 16u + (k & 3u);
+            ty = 16u + (k >> 2);
+        }
+        ivec2 sp = clamp(tile_base + ivec2(int(tx), int(ty)), ivec2(0), raw_max);
+        s_raw[ty][tx] = f16vec4(sanitizeColorH(texelFetch(resolved_tex, sp, 0).rgb), 0.0hf);
+    }
+
+    // 2. 2D-coalesced cooperative load of input_color + gbuffer bounding box (0 integer divides).
+    ivec2 jitter_floor = ivec2(floor(jitter));
+    vec2 inv_out = 1.0 / vec2(out_size_i);
+    vec2 in_size_f = vec2(in_size_i);
+    ivec2 in_min;
+    ivec2 in_dim;
+    if (same_res) {
+        in_min = ivec2(gl_WorkGroupID.xy) * 16 + jitter_floor;
+        in_dim = ivec2(17, 17);
+    } else {
+        ivec2 p0 = ivec2(gl_WorkGroupID.xy) * 16;
+        ivec2 p1 = min(p0 + ivec2(15), out_size_i - ivec2(1));
+        vec2 pos0 = ((vec2(p0) + 0.5) * inv_out) * in_size_f - 0.5 + jitter;
+        vec2 pos1 = ((vec2(p1) + 0.5) * inv_out) * in_size_f - 0.5 + jitter;
+        in_min = ivec2(floor(pos0));
+        ivec2 in_max = ivec2(floor(pos1)) + ivec2(1);
+        in_dim = min(in_max - in_min + ivec2(1), ivec2(18));
+    }
+
+    if (int(lx_u) < in_dim.x && int(ly_u) < in_dim.y) {
+        loadInputTexel(lx_u, ly_u, in_min, in_max_coord);
+    }
+    // Only native AA (17x17) or edge rounding (18x18) needs rows/cols >= 16.
+    if (in_dim.x > 16 || in_dim.y > 16) {
+        if (int(lx_u) + 16 < in_dim.x && int(ly_u) < in_dim.y) {
+            loadInputTexel(lx_u + 16u, ly_u, in_min, in_max_coord);
+        }
+        if (int(ly_u) + 16 < in_dim.y && int(lx_u) < in_dim.x) {
+            loadInputTexel(lx_u, ly_u + 16u, in_min, in_max_coord);
+        }
+        if (int(lx_u) + 16 < in_dim.x && int(ly_u) + 16 < in_dim.y) {
+            loadInputTexel(lx_u + 16u, ly_u + 16u, in_min, in_max_coord);
+        }
+    }
+
+    barrier();
+
+    if (any(greaterThanEqual(p, out_size_i))) return;
+
+    // 3. Compute input_ceiling and veh_w FIRST so s_in registers are dead before loading s_raw.
+    f16vec3 input_ceiling;
+    float16_t veh_w;
+    {
+        vec2 f_f32;
+        ivec2 il;
+        if (same_res) {
+            f_f32 = clamp(jitter - vec2(jitter_floor), vec2(0.0), vec2(1.0));
+            il = ivec2(int(lx_u), int(ly_u));
+        } else {
+            vec2 in_pos = ((vec2(p) + 0.5) * inv_out) * in_size_f - 0.5 + jitter;
+            ivec2 b00 = ivec2(floor(in_pos));
+            f_f32 = clamp(in_pos - vec2(b00), vec2(0.0), vec2(1.0));
+            il = clamp(b00 - in_min, ivec2(0), in_dim - ivec2(2));
+        }
+        f16vec2 f = f16vec2(f_f32);
+        f16vec4 s00 = s_in[il.y][il.x];
+        f16vec4 s10 = s_in[il.y][il.x + 1];
+        f16vec4 s01 = s_in[il.y + 1][il.x];
+        f16vec4 s11 = s_in[il.y + 1][il.x + 1];
+
+        float16_t fx1 = 1.0hf - f.x;
+        float16_t fy1 = 1.0hf - f.y;
+        float16_t w00 = fx1 * fy1;
+        float16_t w10 = f.x * fy1;
+        float16_t w01 = fx1 * f.y;
+        float16_t w11 = f.x * f.y;
+
+        f16vec3 c_bilinear = s00.rgb * w00 + s10.rgb * w10 + s01.rgb * w01 + s11.rgb * w11;
+
+        if (s00.a == s10.a && s00.a == s01.a && s00.a == s11.a) {
+            float16_t lum = max(c_bilinear.r, max(c_bilinear.g, c_bilinear.b));
+            if (s00.a == 0.0hf) {
+                veh_w = 0.0hf;
+                float16_t t = smoothstep(0.08hf, 0.60hf, lum);
+                input_ceiling = c_bilinear * mix(1.08hf, 1.25hf, t) + f16vec3(mix(0.004hf, 0.020hf, t));
+            } else {
+                veh_w = 1.0hf;
+                float16_t t = smoothstep(0.10hf, 0.75hf, lum);
+                input_ceiling = c_bilinear * mix(1.10hf, 1.45hf, t) + f16vec3(mix(0.006hf, 0.035hf, t));
+            }
+        } else {
+            veh_w = 0.0hf;
+            f16vec3 veh_sum = f16vec3(0.0hf);
+            if (s00.a > 0.0hf) { veh_sum += s00.rgb * w00; veh_w += w00; }
+            if (s10.a > 0.0hf) { veh_sum += s10.rgb * w10; veh_w += w10; }
+            if (s01.a > 0.0hf) { veh_sum += s01.rgb * w01; veh_w += w01; }
+            if (s11.a > 0.0hf) { veh_sum += s11.rgb * w11; veh_w += w11; }
+
+            float16_t road_w = 1.0hf - veh_w;
+            f16vec3 road_sum = max(c_bilinear - veh_sum, f16vec3(0.0hf));
+
+            f16vec3 veh_ref = veh_w > 0.0hf ? (veh_sum / veh_w) : f16vec3(0.0hf);
+            float16_t veh_lum = max(veh_ref.r, max(veh_ref.g, veh_ref.b));
+            float16_t tv = smoothstep(0.10hf, 0.75hf, veh_lum);
+            f16vec3 veh_bound = veh_ref * mix(1.10hf, 1.45hf, tv) + f16vec3(mix(0.006hf, 0.035hf, tv));
+
+            f16vec3 road_ref = road_w > 0.0hf ? (road_sum / road_w) : f16vec3(0.0hf);
+            float16_t road_lum = max(road_ref.r, max(road_ref.g, road_ref.b));
+            float16_t tr_s = smoothstep(0.08hf, 0.60hf, road_lum);
+            f16vec3 road_bound = road_ref * mix(1.08hf, 1.25hf, tr_s) + f16vec3(mix(0.004hf, 0.020hf, tr_s));
+
+            float16_t edge = smoothstep(0.50hf, 0.60hf, veh_w);
+            input_ceiling = mix(road_bound, veh_bound, edge);
+        }
+    }
+
+    // 4. Load 5-tap cross in registers; consume outer 8 neighbors incrementally to minimize regs.
+    int lx = int(lx_u) + 2;
+    int ly = int(ly_u) + 2;
+    f16vec3 raw_center = s_raw[ly][lx].rgb;
+    f16vec3 left       = s_raw[ly][lx - 1].rgb;
+    f16vec3 right      = s_raw[ly][lx + 1].rgb;
+    f16vec3 top        = s_raw[ly - 1][lx].rgb;
+    f16vec3 bottom     = s_raw[ly + 1][lx].rgb;
+
+    f16vec3 firefly_ceiling;
+    {
+        f16vec3 p0_hi = max(left, right);
+        f16vec3 p1_hi = max(top, bottom);
+        f16vec3 hi_max0 = max(p0_hi, p1_hi);
+        f16vec3 hi_min0 = min(p0_hi, p1_hi);
+
+        f16vec3 p2_hi = max(s_raw[ly - 1][lx - 1].rgb, s_raw[ly + 1][lx + 1].rgb);
+        f16vec3 p3_hi = max(s_raw[ly - 1][lx + 1].rgb, s_raw[ly + 1][lx - 1].rgb);
+        f16vec3 hi_max1 = max(p2_hi, p3_hi);
+        f16vec3 hi_min1 = min(p2_hi, p3_hi);
+
+        f16vec3 rank2 = max(min(hi_max0, hi_max1), max(hi_min0, hi_min1));
+        f16vec3 v_sandwich = max(min(top, s_raw[ly - 2][lx].rgb), min(bottom, s_raw[ly + 2][lx].rgb));
+        f16vec3 h_sandwich = max(min(left, s_raw[ly][lx - 2].rgb), min(right, s_raw[ly][lx + 2].rgb));
+
+        f16vec3 spatial_min = min(rank2, min(v_sandwich, h_sandwich));
+        firefly_ceiling = min(spatial_min * 1.30hf + f16vec3(0.035hf), input_ceiling);
+    }
+
+    f16vec3 center = min(raw_center, firefly_ceiling);
+
+    if (amount <= 1e-4) {
+        imageStore(result_img, p, vec4(vec3(center), 1.0));
+        return;
+    }
+
+    f16vec3 mx4_raw = max(max(left, right), max(top, bottom));
+    f16vec3 mn4_raw = min(min(left, right), min(top, bottom));
+    f16vec3 peak = min(max(center, mx4_raw), firefly_ceiling);
+    f16vec3 low  = min(center, mn4_raw);
+
+    float16_t peak_val = max(peak.r, max(peak.g, peak.b));
+    float16_t highlight = smoothstep(0.35hf, 0.85hf, peak_val);
+    float16_t amt_h = float16_t(amount) * (1.0hf - highlight);
+
+    float16_t sil_factor = 4.0hf * veh_w * (1.0hf - veh_w);
+    amt_h *= (1.0hf - 0.75hf * sil_factor);
+
+    float16_t color_scale = max(1.0hf, peak_val);
+    if (all(lessThanEqual(vec3(peak - low), vec3(1e-6 * float(color_scale))))) {
+        imageStore(result_img, p, vec4(vec3(center), 1.0));
+        return;
+    }
+
+    // 5. Inlined FP16 RCAS (FSR_RCAS_DENOISE=1) using registers already loaded.
+    float16_t inv_scale = 1.0hf / color_scale;
+    f16vec3 b = top        * inv_scale;
+    f16vec3 d = left       * inv_scale;
+    f16vec3 e = raw_center * inv_scale;
+    f16vec3 f = right      * inv_scale;
+    f16vec3 h = bottom     * inv_scale;
+
+    float16_t bL = b.b * 0.5hf + (b.r * 0.5hf + b.g);
+    float16_t dL = d.b * 0.5hf + (d.r * 0.5hf + d.g);
+    float16_t eL = e.b * 0.5hf + (e.r * 0.5hf + e.g);
+    float16_t fL = f.b * 0.5hf + (f.r * 0.5hf + f.g);
+    float16_t hL = h.b * 0.5hf + (h.r * 0.5hf + h.g);
+
+    float16_t nz = 0.25hf * (bL + dL + fL + hL) - eL;
+    float16_t maxL = max(max(max(bL, dL), eL), max(fL, hL));
+    float16_t minL = min(min(min(bL, dL), eL), min(fL, hL));
+    float16_t spanL = max(maxL - minL, 1e-4hf);
+    nz = clamp(abs(nz) / spanL, 0.0hf, 1.0hf);
+    nz = -0.5hf * nz + 1.0hf;
+
+    f16vec3 mn4 = mn4_raw * inv_scale;
+    f16vec3 mx4 = mx4_raw * inv_scale;
+
+    f16vec3 hitMin = min(mn4, e) / max(4.0hf * mx4, f16vec3(1e-4hf));
+    f16vec3 hitMax = (1.0hf - max(mx4, e)) / min(4.0hf * mn4 - 4.0hf, f16vec3(-1e-4hf));
+    f16vec3 lobe3 = max(-hitMin, hitMax);
+    float16_t rcas_con = float16_t(exp2(-2.0 * (1.0 - min(float(amt_h), 1.0))));
+    float16_t lobe = max(-kRcasLimit, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0hf)) * rcas_con * nz;
+
+    float16_t rcpL = 1.0hf / (4.0hf * lobe + 1.0hf);
+    f16vec3 sharpened = (lobe * (b + d + h + f) + e) * rcpL;
+
+    if (any(isnan(sharpened)) || any(isinf(sharpened))) {
+        sharpened = center * inv_scale;
+    }
+    f16vec3 out_color = mix(center, sharpened * color_scale, amt_h);
+    low = min(low, peak);
+    out_color = clamp(out_color, low, peak);
+    out_color = min(out_color, firefly_ceiling);
+    out_color = clamp(out_color, f16vec3(0.0hf), max_float_h);
+    imageStore(result_img, p, vec4(vec3(out_color), 1.0));
+}

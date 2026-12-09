@@ -1,4 +1,7 @@
 #include "../../../shim/bbport_diagnostics.h"
+#ifndef BB_NVTX
+#define BB_NVTX 0
+#endif
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport: BB_GPU_PROFILE=1 - GPU time per render pass, dispatch and upscaler run. A timestamp is
 // written where each of them starts (and at the frame end); the time to the next timestamp is
@@ -26,7 +29,7 @@ class GpuProfiler {
 public:
     /// The profiler when BB_GPU_PROFILE=1, else null.
     static GpuProfiler* Get() noexcept {
-        return BB_DIAGNOSTICS ? instance_ptr : nullptr;
+        return (BB_DIAGNOSTICS || BB_NVTX) ? instance_ptr : nullptr;
     }
     static void Init(const Instance& instance, Scheduler& scheduler);
 

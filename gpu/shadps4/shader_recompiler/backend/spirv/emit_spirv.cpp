@@ -588,6 +588,17 @@ void SetupRoundingMode(EmitContext& ctx, const Profile& profile, const RuntimeIn
 
 void SetupInfNanPreserveMode(EmitContext& ctx, const Profile& profile,
                              const RuntimeInfo& runtime_info, Id main_func) {
+    // bbport: BB_FAST_FP_MODE=1 (default) skips SignedZeroInfNanPreserve on Fragment/Compute stages
+    // (keeping VS/TCS/TES/GS strict for depth/position invariance); =0 off, =2 all stages.
+    static const int fast_fp_mode = [] {
+        const char* env = std::getenv("BB_FAST_FP_MODE");
+        return env ? std::atoi(env) : 1;
+    }();
+    if (fast_fp_mode >= 2 ||
+        (fast_fp_mode == 1 &&
+         (ctx.sw_stage == SwStage::Fragment || ctx.sw_stage == SwStage::Compute))) {
+        return;
+    }
     if (profile.support_fp16_signed_zero_inf_nan_preserve ||
         profile.support_fp32_signed_zero_inf_nan_preserve ||
         profile.support_fp64_signed_zero_inf_nan_preserve) {

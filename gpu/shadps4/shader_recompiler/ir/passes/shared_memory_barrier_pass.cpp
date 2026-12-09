@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <unordered_set>
 #include <vector>
 #include "common/logging/log.h"
@@ -26,9 +27,25 @@ static bool IsWriteShared(const IR::Inst& inst) {
            opcode == IR::Opcode::WriteSharedU64;
 }
 
+static bool IsLdsAccess(const IR::Inst& inst) {
+    const IR::Opcode opcode = inst.GetOpcode();
+    return IsLoadShared(inst) || IsWriteShared(inst) ||
+           (opcode >= IR::Opcode::SharedAtomicIAdd32 &&
+            opcode <= IR::Opcode::SharedAtomicCmpSwap64);
+}
+
+static bool BlockTouchesLds(const IR::Block& block) {
+    for (const IR::Inst& inst : block.Instructions()) {
+        if (IsLdsAccess(inst)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Inserts barriers when a shared memory write and read occur in the same basic block.
 // Returns the number of barriers inserted.
-static u32 EmitBarrierInBlock(IR::Block* block) {
+static u32 EmitBarrierInBlock(IR::Block* block, bool opt_barriers, bool need_trailing) {
     u32 num_barriers{};
     enum class BarrierAction : u32 {
         None,
@@ -37,6 +54,10 @@ static u32 EmitBarrierInBlock(IR::Block* block) {
     };
     BarrierAction action{};
     for (IR::Inst& inst : block->Instructions()) {
+        if (opt_barriers && inst.GetOpcode() == IR::Opcode::Barrier) {
+            action = BarrierAction::None;
+            continue;
+        }
         if (IsLoadShared(inst)) {
             if (action == BarrierAction::BarrierOnRead) {
                 IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
@@ -55,7 +76,7 @@ static u32 EmitBarrierInBlock(IR::Block* block) {
             action = BarrierAction::BarrierOnRead;
         }
     }
-    if (action != BarrierAction::None) {
+    if (action != BarrierAction::None && (!opt_barriers || need_trailing)) {
         IR::IREmitter ir{*block, --block->end()};
         ir.Barrier();
         ++num_barriers;
@@ -65,10 +86,15 @@ static u32 EmitBarrierInBlock(IR::Block* block) {
 
 using NodeSet = std::unordered_set<const IR::Block*>;
 
-static void EmitBarrierAtBlockStart(IR::Block* block) {
+static bool EmitBarrierAtBlockStart(IR::Block* block, bool opt_barriers) {
     auto insert_point = std::ranges::find_if_not(block->Instructions(), IR::IsPhi);
+    if (opt_barriers && insert_point != block->Instructions().end() &&
+        insert_point->GetOpcode() == IR::Opcode::Barrier) {
+        return false;
+    }
     IR::IREmitter ir{*block, insert_point};
     ir.Barrier();
+    return true;
 }
 
 static bool IsDivergent(const IR::U1& cond) {
@@ -132,13 +158,15 @@ static bool IsDivergent(const IR::U1& cond, bool strict) {
 // Inserts a barrier after divergent conditional blocks to avoid undefined
 // behavior when some threads write and others read from shared memory.
 static u32 EmitBarrierInMergeBlock(const IR::AbstractSyntaxNode::Data& data,
-                                   NodeSet& divergence_end, u32& divergence_depth, bool strict) {
+                                   NodeSet& divergence_end, u32& divergence_depth, bool strict,
+                                   bool opt_barriers, bool emit_merge_barrier) {
     const IR::U1 cond = data.if_node.cond;
     u32 num_barriers{};
     if (IsDivergent(cond, strict)) {
-        if (divergence_depth == 0) {
-            EmitBarrierAtBlockStart(data.if_node.merge);
-            ++num_barriers;
+        if (divergence_depth == 0 && emit_merge_barrier) {
+            if (EmitBarrierAtBlockStart(data.if_node.merge, opt_barriers)) {
+                ++num_barriers;
+            }
         }
         ++divergence_depth;
         divergence_end.emplace(data.if_node.merge);
@@ -198,12 +226,77 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
     }
     // Conditions only uniform within a subgroup are divergent in multi wave workgroups.
     const bool strict = multi_wave;
+    // bbport: BB_LDS_BARRIER_OPT=1 (default) skips provably redundant LDS barriers:
+    // - existing Barrier instructions reset pending action and suppress duplicates
+    // - trailing block/merge barriers are omitted when no subsequent code (or enclosing loop) touches LDS
+    // - divergent If/Loop merge barriers are omitted when the If/Loop body never touches LDS
+    static const bool opt_barriers_env = [] {
+        const char* env = std::getenv("BB_LDS_BARRIER_OPT");
+        return !env || env[0] != '0';
+    }();
     using Type = IR::AbstractSyntaxNode::Type;
+    const IR::AbstractSyntaxList& list = program.syntax_list;
+    const size_t num_nodes = list.size();
+
+    bool opt_barriers = opt_barriers_env;
+    std::vector<size_t> end_of(num_nodes, num_nodes);
+    std::vector<bool> node_has_lds(num_nodes, false);
+    std::vector<bool> suffix_lds(num_nodes + 1, false);
+    if (opt_barriers) {
+        std::vector<size_t> open;
+        for (size_t i = 0; i < num_nodes; ++i) {
+            const auto& node = list[i];
+            if (node.type == Type::Block) {
+                node_has_lds[i] = BlockTouchesLds(*node.data.block);
+            } else if (node.type == Type::If || node.type == Type::Loop) {
+                open.push_back(i);
+            } else if (node.type == Type::EndIf || node.type == Type::Repeat) {
+                if (open.empty()) {
+                    opt_barriers = false;
+                    break;
+                }
+                const size_t start = open.back();
+                open.pop_back();
+                const auto& start_node = list[start];
+                const bool matches =
+                    node.type == Type::EndIf
+                        ? start_node.type == Type::If &&
+                              start_node.data.if_node.merge == node.data.end_if.merge
+                        : start_node.type == Type::Loop &&
+                              start_node.data.loop.merge == node.data.repeat.merge;
+                if (!matches) {
+                    opt_barriers = false;
+                    break;
+                }
+                end_of[start] = i;
+            }
+        }
+        if (!open.empty()) {
+            opt_barriers = false;
+        }
+        if (opt_barriers) {
+            for (size_t i = num_nodes; i-- > 0;) {
+                suffix_lds[i] = suffix_lds[i + 1] || node_has_lds[i];
+            }
+        }
+    }
+    const auto range_has_lds = [&](size_t first, size_t last) {
+        for (size_t k = first; k <= last && k < num_nodes; ++k) {
+            if (node_has_lds[k]) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     u32 divergence_depth{};
     u32 num_barriers{};
     NodeSet divergence_end;
+    std::vector<bool> loop_has_lds_stack;
+    u32 enclosing_lds_loops{};
     const NodeSet divergent_loops = FindDivergentLoops(program.syntax_list, strict);
-    for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+    for (size_t i = 0; i < num_nodes; ++i) {
+        const IR::AbstractSyntaxNode& node = list[i];
         if (node.type == Type::EndIf) {
             if (divergence_end.contains(node.data.end_if.merge)) {
                 --divergence_depth;
@@ -213,25 +306,51 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
         // Check if branch depth is zero, we don't want to insert barrier in potentially divergent
         // code.
         if (node.type == Type::If) {
-            num_barriers +=
-                EmitBarrierInMergeBlock(node.data, divergence_end, divergence_depth, strict);
+            const bool emit_merge =
+                !opt_barriers ||
+                (range_has_lds(i, end_of[i]) &&
+                 (enclosing_lds_loops > 0 || suffix_lds[end_of[i] + 1]));
+            num_barriers += EmitBarrierInMergeBlock(node.data, divergence_end, divergence_depth,
+                                                    strict, opt_barriers, emit_merge);
             continue;
         }
-        if (node.type == Type::Loop && divergent_loops.contains(node.data.loop.merge)) {
-            ++divergence_depth;
+        if (node.type == Type::Loop) {
+            const bool body_lds = !opt_barriers || range_has_lds(i, end_of[i]);
+            loop_has_lds_stack.push_back(body_lds);
+            if (body_lds) {
+                ++enclosing_lds_loops;
+            }
+            if (divergent_loops.contains(node.data.loop.merge)) {
+                ++divergence_depth;
+            }
             continue;
         }
-        if (node.type == Type::Repeat && divergent_loops.contains(node.data.repeat.merge)) {
-            ASSERT(divergence_depth > 0);
-            --divergence_depth;
-            if (divergence_depth == 0) {
-                EmitBarrierAtBlockStart(node.data.repeat.merge);
-                ++num_barriers;
+        if (node.type == Type::Repeat) {
+            bool body_lds = true;
+            if (!loop_has_lds_stack.empty()) {
+                body_lds = loop_has_lds_stack.back();
+                loop_has_lds_stack.pop_back();
+                if (body_lds) {
+                    --enclosing_lds_loops;
+                }
+            }
+            if (divergent_loops.contains(node.data.repeat.merge)) {
+                ASSERT(divergence_depth > 0);
+                --divergence_depth;
+                const bool emit_merge =
+                    !opt_barriers || (body_lds && (enclosing_lds_loops > 0 || suffix_lds[i + 1]));
+                if (divergence_depth == 0 && emit_merge) {
+                    if (EmitBarrierAtBlockStart(node.data.repeat.merge, opt_barriers)) {
+                        ++num_barriers;
+                    }
+                }
             }
             continue;
         }
         if (node.type == Type::Block && divergence_depth == 0) {
-            num_barriers += EmitBarrierInBlock(node.data.block);
+            const bool need_trailing =
+                !opt_barriers || enclosing_lds_loops > 0 || suffix_lds[i + 1];
+            num_barriers += EmitBarrierInBlock(node.data.block, opt_barriers, need_trailing);
         }
     }
     if (multi_wave && num_barriers != 0) {

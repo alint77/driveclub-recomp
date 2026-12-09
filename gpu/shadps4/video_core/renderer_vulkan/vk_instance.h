@@ -200,6 +200,11 @@ public:
         return dynamic_state_3;
     }
 
+    /// Returns true when VK_KHR_pipeline_executable_properties is enabled (BB_SHADER_STATS).
+    bool IsPipelineExecutablePropertiesSupported() const {
+        return pipeline_executable_properties;
+    }
+
     /// Returns true when the extendedDynamicState3ColorWriteMask feature of
     /// VK_EXT_extended_dynamic_state3 is supported.
     bool IsDynamicColorWriteMaskSupported() const {
@@ -661,6 +666,7 @@ private:
     bool compute_shader_derivatives{};
     bool mixed_float_dot_product{}; // bbport: VK_VALVE_shader_mixed_float_dot_product (FSR 4.1.1)
     bool anti_lag{};                // bbport: VK_AMD_anti_lag is enabled (Radeon; off with BB_ANTI_LAG=0)
+    bool pipeline_executable_properties{}; // bbport: BB_SHADER_STATS: VK_KHR_pipeline_executable_properties
     bool supports_memory_budget{};
     bool reflex_supported{};
     bool supports_block_texel_view{};

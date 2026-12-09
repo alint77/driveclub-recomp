@@ -2071,6 +2071,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     bseq.Next(BbPhase::BeginRendering);
     const RenderState& state = BeginRendering(pipeline);
     const u64 hit_pass_seq = last_begin_hit ? begin_memo.pass_seq : 0;
+    if (batch_draws != 0 && (!hit_pass_seq || scheduler.ActivePassSeq() != hit_pass_seq) &&
+        scheduler.WillBeginRendering(state)) {
+        FlushPendingBatch();
+    }
 #if BB_NVTX
     if (DrawCensus::On()) {
         DrawCensus::Note(pipeline, state, texture_set_hits, texture_set_misses, texture_set_why,
@@ -2588,17 +2592,29 @@ vk::ImageView Rasterizer::HdrHudless(VAddr address) const {
     return {};
 }
 
-void Rasterizer::FlushLongBatch() {
+static u32 FlushLongBatchInterval() {
     static const u32 interval = [] {
         const char* env = std::getenv("BB_FLUSH_DRAWS");
-        // Larger batches improved frame pacing in the eight-car rain benchmark on a four-core
-        // host. BB_FLUSH_DRAWS can override the low-thread-count default.
-        const long default_interval = BbThreads::Available() <= 8 ? 192 : 96;
-        const long v = env ? std::atol(env) : default_interval;
+        // bbport: larger batches (512 default, deferred to render-pass boundaries by
+        // BB_FLUSH_AT_PASS_END) cut WDDM/Vulkan submission overhead and avoid mid-pass
+        // EndRendering splits while still flushing mid-frame for readback latency.
+        const long v = env ? std::atol(env) : 512;
         return v <= 0 ? 0u : u32(std::max<long>(v, 64));
     }();
-    // bbport: on stage B too: while packets are in flight it owns the scheduler (two-stage pipe). Skipped there
-    // before, the pipe lost the 96-draw batching and the guest waited twice as long for readbacks.
+    return interval;
+}
+
+static bool FlushAtPassEnd() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_FLUSH_AT_PASS_END");
+        return !env || env[0] != '0';
+    }();
+    return on;
+}
+
+void Rasterizer::FlushLongBatch() {
+    const u32 interval = FlushLongBatchInterval();
+    // bbport: on stage B too: while packets are in flight it owns the scheduler (two-stage pipe).
     if (!interval) {
         return;
     }
@@ -2608,11 +2624,29 @@ void Rasterizer::FlushLongBatch() {
         batch_draws = 0;
     }
     if (++batch_draws >= interval) {
-        batch_draws = 0;
-        // BB_ASYNC_SUBMIT (default on): the recording thread ends and submits the batch while this one goes on.
-        scheduler.FlushAsync();
-        batch_tick = scheduler.CurrentTick();
+        if (!FlushAtPassEnd() || scheduler.ActivePassSeq() == 0) {
+            batch_draws = 0;
+            // BB_ASYNC_SUBMIT (default on): the recording thread ends and submits the batch while this one goes on.
+            scheduler.FlushAsync();
+            batch_tick = scheduler.CurrentTick();
+        }
     }
+}
+
+void Rasterizer::FlushPendingBatch() {
+    const u32 interval = FlushLongBatchInterval();
+    if (!interval || batch_draws < interval) {
+        return;
+    }
+    const u64 tick = scheduler.CurrentTick();
+    if (tick != batch_tick) {
+        batch_tick = tick;
+        batch_draws = 0;
+        return;
+    }
+    batch_draws = 0;
+    scheduler.FlushAsync();
+    batch_tick = scheduler.CurrentTick();
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
@@ -2681,6 +2715,10 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     const RenderState& state = BeginRendering(pipeline);
     const u64 hit_pass_seq = last_begin_hit ? begin_memo.pass_seq : 0;
+    if (batch_draws != 0 && (!hit_pass_seq || scheduler.ActivePassSeq() != hit_pass_seq) &&
+        scheduler.WillBeginRendering(state)) {
+        FlushPendingBatch();
+    }
 
     BindVertexBuffers(pipeline);
     if (is_indexed) {
@@ -2880,6 +2918,9 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
         }
     }
 
+    if (batch_draws != 0) {
+        FlushPendingBatch();
+    }
     cseq.Next(BbPhase::CsBindTotal);
     if (!BindResources(pipeline)) {
         return;
@@ -5008,8 +5049,16 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                             }
                         }
                         if (!joined) {
+                            static const bool cs_stage_barrier = [] {
+                                const char* env = std::getenv("BB_COMPUTE_STAGE_BARRIER");
+                                return !env || env[0] != '0';
+                            }();
+                            const auto dst_stage =
+                                (cs_stage_barrier && stage.sw_stage == Shader::SwStage::Compute)
+                                    ? vk::PipelineStageFlagBits2::eComputeShader
+                                    : vk::PipelineStageFlagBits2::eAllCommands;
                             barrier |= runtime.Transit(
-                                &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+                                &image, vk::ImageLayout::eGeneral, dst_stage,
                                 vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
                             auto& run = image.backing->general_ranges;
                             run.read.assign(use->read.begin(), use->read.end());
@@ -5019,14 +5068,30 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
                         }
                     }
                 } else {
+                    static const bool cs_stage_barrier = [] {
+                        const char* env = std::getenv("BB_COMPUTE_STAGE_BARRIER");
+                        return !env || env[0] != '0';
+                    }();
+                    const auto dst_stage =
+                        (cs_stage_barrier && stage.sw_stage == Shader::SwStage::Compute)
+                            ? vk::PipelineStageFlagBits2::eComputeShader
+                            : vk::PipelineStageFlagBits2::eAllCommands;
                     barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+                        &image, vk::ImageLayout::eGeneral, dst_stage,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
                 }
             } else {
                 if (is_storage) {
+                    static const bool cs_stage_barrier = [] {
+                        const char* env = std::getenv("BB_COMPUTE_STAGE_BARRIER");
+                        return !env || env[0] != '0';
+                    }();
+                    const auto dst_stage =
+                        (cs_stage_barrier && stage.sw_stage == Shader::SwStage::Compute)
+                            ? vk::PipelineStageFlagBits2::eComputeShader
+                            : vk::PipelineStageFlagBits2::eAllCommands;
                     barrier |= runtime.Transit(
-                        &image, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eAllCommands,
+                        &image, vk::ImageLayout::eGeneral, dst_stage,
                         vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
                         desc.view_info.range);
                 } else {

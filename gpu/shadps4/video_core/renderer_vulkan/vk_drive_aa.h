@@ -171,6 +171,11 @@ private:
     vk::UniquePipeline sharpen_pipeline;
     /// Direct R11G11B10F output variant: fuses drive_aa_copy into taa_sharpen for native DLAA.
     vk::UniquePipeline sharpen_hdr11_pipeline;
+    /// Fast 16x16 tiled + LDS-cached sharpen variants (BB_SHARPEN_FAST=1 default, 0=legacy 8x8).
+    vk::UniqueDescriptorSetLayout sharpen_fast_desc_layout;
+    vk::UniquePipelineLayout sharpen_fast_pipeline_layout;
+    vk::UniquePipeline sharpen_fast_pipeline;
+    vk::UniquePipeline sharpen_hdr11_fast_pipeline;
     /// Views of the result with the swizzles the game samples it with (Redirect).
     std::array<std::pair<vk::ComponentMapping, vk::UniqueImageView>, 4> swizzled_views{};
     vk::UniqueDescriptorSetLayout copy_desc_layout;
