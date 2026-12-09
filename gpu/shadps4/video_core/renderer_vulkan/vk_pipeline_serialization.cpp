@@ -30,10 +30,13 @@ static u32 ShaderBinaryVersion() {
         const u32 fast_fp_bits = fast_fp ? (static_cast<u32>(std::atoi(fast_fp)) & 3u) : 1u;
         const char* lds_bar_opt = std::getenv("BB_LDS_BARRIER_OPT");
         const bool lds_bar_opt_on = !lds_bar_opt || lds_bar_opt[0] != '0';
+        const char* cube_bypass = std::getenv("BB_NATIVE_CUBE_BYPASS");
+        const bool cube_bypass_on = !cube_bypass || cube_bypass[0] != '0';
         // 82: four-phase convex repeat sampling without the coarsest-mip mean/gain.
         // 83: vehicle motion vectors for DLSS (the motion shaders changed).
         // 84: Fragment/Compute FFMA contraction, HW interpolation on NVIDIA, LegacyMul fast-path.
-        return (84u << 16) +
+        // 85: NativeCubeBypass (V_CUBE* -> direct CubeArray coords) + fast FPMedTri32.
+        return (85u << 16) +
                (BbSettings::Get().startup_texture_repetition ? 1024u : 0u) +
                (nan && std::atoi(nan) != 0 ? 1u : 0u) +
                (undef && std::atoi(undef) != 0 ? 2u : 0u) +
@@ -44,6 +47,7 @@ static u32 ShaderBinaryVersion() {
                (manual_interp && manual_interp[0] == '1' ? 64u : 0u) +
                (fast_fp_bits << 7) +
                (lds_bar_opt_on ? 2048u : 0u) +
+               (cube_bypass_on ? 4096u : 0u) +
                (!wide || !wide[0] || wide[0] == '1' ? 512u : 0u);
     }();
     return version;

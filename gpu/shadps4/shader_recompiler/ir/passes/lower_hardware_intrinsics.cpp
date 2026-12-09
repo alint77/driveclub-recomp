@@ -87,4 +87,59 @@ void LowerHardwareIntrinsics(IR::Program& program) {
     }
 }
 
+static IR::F32 SelectCubeResult(IR::IREmitter& ir, const IR::F32& x, const IR::F32& y,
+                                const IR::F32& z, const IR::F32& x_res, const IR::F32& y_res,
+                                const IR::F32& z_res) {
+    const IR::F32 abs_x{ir.FPAbs(x)};
+    const IR::F32 abs_y{ir.FPAbs(y)};
+    const IR::F32 abs_z{ir.FPAbs(z)};
+    const IR::U1 z_face_cond{
+        ir.LogicalAnd(ir.FPGreaterThanEqual(abs_z, abs_x), ir.FPGreaterThanEqual(abs_z, abs_y))};
+    const IR::U1 y_face_cond{ir.FPGreaterThanEqual(abs_y, abs_x)};
+    return IR::F32{ir.Select(z_face_cond, z_res, ir.Select(y_face_cond, y_res, x_res))};
+}
+
+void LowerCubeIntrinsics(IR::Program& program) {
+    for (IR::Block* const block : program.blocks) {
+        for (auto it = block->begin(); it != block->end();) {
+            IR::Inst& inst = *it++;
+            const IR::Opcode op = inst.GetOpcode();
+            if (op != IR::Opcode::CubeFaceId && op != IR::Opcode::CubeFaceSc &&
+                op != IR::Opcode::CubeFaceTc && op != IR::Opcode::CubeFaceMa) {
+                continue;
+            }
+            if (!inst.HasUses()) {
+                inst.Invalidate();
+                block->Instructions().erase(IR::Block::InstructionList::s_iterator_to(inst));
+                continue;
+            }
+            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
+            const IR::F32 x{inst.Arg(0)};
+            const IR::F32 y{inst.Arg(1)};
+            const IR::F32 z{inst.Arg(2)};
+            IR::F32 result{};
+            if (op == IR::Opcode::CubeFaceId) {
+                const IR::F32 x_face{ir.Select(ir.FPLessThan(x, ir.Imm32(0.f)), ir.Imm32(1.f), ir.Imm32(0.f))};
+                const IR::F32 y_face{ir.Select(ir.FPLessThan(y, ir.Imm32(0.f)), ir.Imm32(3.f), ir.Imm32(2.f))};
+                const IR::F32 z_face{ir.Select(ir.FPLessThan(z, ir.Imm32(0.f)), ir.Imm32(5.f), ir.Imm32(4.f))};
+                result = SelectCubeResult(ir, x, y, z, x_face, y_face, z_face);
+            } else if (op == IR::Opcode::CubeFaceSc) {
+                const IR::F32 x_sc{ir.Select(ir.FPLessThan(x, ir.Imm32(0.f)), z, ir.FPNeg(z))};
+                const IR::F32 y_sc{x};
+                const IR::F32 z_sc{ir.Select(ir.FPLessThan(z, ir.Imm32(0.f)), ir.FPNeg(x), x)};
+                result = SelectCubeResult(ir, x, y, z, x_sc, y_sc, z_sc);
+            } else if (op == IR::Opcode::CubeFaceTc) {
+                const IR::F32 x_z_tc{ir.FPNeg(y)};
+                const IR::F32 y_tc{ir.Select(ir.FPLessThan(y, ir.Imm32(0.f)), ir.FPNeg(z), z)};
+                result = SelectCubeResult(ir, x, y, z, x_z_tc, y_tc, x_z_tc);
+            } else {
+                const IR::F32 two{ir.Imm32(2.f)};
+                result = SelectCubeResult(ir, x, y, z, ir.FPMul(x, two), ir.FPMul(y, two),
+                                          ir.FPMul(z, two));
+            }
+            inst.ReplaceUsesWithAndRemove(result);
+        }
+    }
+}
+
 } // namespace Shader::Optimization

@@ -450,6 +450,10 @@ OPCODE(ImageAtomicCmpSwap32,                                U32,            Opaq
 
 // Cube operations - optional, usable if profile.supports_native_cube_calc
 OPCODE(CubeFaceIndex,                                       F32,            F32x3,                                                                          )
+OPCODE(CubeFaceId,                                          F32,            F32,            F32,            F32,                                            )
+OPCODE(CubeFaceSc,                                          F32,            F32,            F32,            F32,                                            )
+OPCODE(CubeFaceTc,                                          F32,            F32,            F32,            F32,                                            )
+OPCODE(CubeFaceMa,                                          F32,            F32,            F32,            F32,                                            )
 
 // Warp operations
 OPCODE(LaneId,                                              U32,                                                                                            )

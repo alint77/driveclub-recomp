@@ -104,11 +104,14 @@ Id EmitFPMaxTri32(EmitContext& ctx, Id a, Id b, Id c) {
 }
 
 Id EmitFPMedTri32(EmitContext& ctx, Id a, Id b, Id c) {
+    const Id mmx{ctx.OpFMin(ctx.F32[1], ctx.OpFMax(ctx.F32[1], a, b), c)};
+    const Id med3{ctx.OpFMax(ctx.F32[1], ctx.OpFMin(ctx.F32[1], a, b), mmx)};
+    if (!NanSafeMinMax() && FastFpStage(ctx)) {
+        return med3;
+    }
     const Id is_nan{ctx.OpLogicalOr(
         ctx.U1[1], ctx.OpIsNan(ctx.U1[1], a),
         ctx.OpLogicalOr(ctx.U1[1], ctx.OpIsNan(ctx.U1[1], b), ctx.OpIsNan(ctx.U1[1], c)))};
-    const Id mmx{ctx.OpFMin(ctx.F32[1], ctx.OpFMax(ctx.F32[1], a, b), c)};
-    const Id med3{ctx.OpFMax(ctx.F32[1], ctx.OpFMin(ctx.F32[1], a, b), mmx)};
     const Id min3{ctx.OpNMin(ctx.F32[1], a, ctx.OpNMin(ctx.F32[1], b, c))};
     return ctx.OpSelect(ctx.F32[1], is_nan, min3, med3);
 }

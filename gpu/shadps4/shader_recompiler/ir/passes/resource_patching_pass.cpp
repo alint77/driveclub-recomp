@@ -634,10 +634,177 @@ void PatchBufferArgs(IR::Inst& inst, Info& info) {
                 CalculateBufferAddress(ir, inst, info, buffer, buffer.stride));
 }
 
-IR::Value FixCubeCoords(IR::IREmitter& ir, const AmdGpu::Image& image, const IR::Value& x,
-                        const IR::Value& y, const IR::Value& face) {
+static bool SameIrValue(const IR::Value& a, const IR::Value& b) {
+    if (a.Type() != b.Type() || a.IsImmediate() != b.IsImmediate()) {
+        return false;
+    }
+    if (a.IsImmediate()) {
+        return a.Type() == IR::Type::F32 ? (a.F32() == b.F32()) : (a.U64() == b.U64());
+    }
+    return a.Inst() == b.Inst();
+}
+
+static bool SameCubeVec3(const IR::Inst* a, const IR::Inst* b) {
+    return a && b && SameIrValue(a->Arg(0), b->Arg(0)) && SameIrValue(a->Arg(1), b->Arg(1)) &&
+           SameIrValue(a->Arg(2), b->Arg(2));
+}
+
+static bool IsF32Imm(const IR::Value& v, float expected) {
+    return v.IsImmediate() && v.Type() == IR::Type::F32 && v.F32() == expected;
+}
+
+static bool UnwrapCubeAdd15(const IR::Value& v, IR::Value& out_a, IR::Value& out_b) {
+    if (v.IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* inst = v.Inst();
+    if (inst->GetOpcode() == IR::Opcode::FPFma32 && IsF32Imm(inst->Arg(2), 1.5f)) {
+        out_a = inst->Arg(0);
+        out_b = inst->Arg(1);
+        return true;
+    }
+    if (inst->GetOpcode() == IR::Opcode::FPAdd32) {
+        IR::Value mul{};
+        if (IsF32Imm(inst->Arg(1), 1.5f)) {
+            mul = inst->Arg(0);
+        } else if (IsF32Imm(inst->Arg(0), 1.5f)) {
+            mul = inst->Arg(1);
+        } else {
+            return false;
+        }
+        if (!mul.IsImmediate() && mul.Inst()->GetOpcode() == IR::Opcode::FPMul32) {
+            out_a = mul.Inst()->Arg(0);
+            out_b = mul.Inst()->Arg(1);
+            return true;
+        }
+    }
+    return false;
+}
+
+static const IR::Inst* MatchRcpAbsCubeMa(const IR::Value& v) {
+    if (v.IsImmediate()) {
+        return nullptr;
+    }
+    const IR::Inst* inst = v.Inst();
+    IR::Value abs_v{};
+    if (inst->GetOpcode() == IR::Opcode::FPRecip32) {
+        abs_v = inst->Arg(0);
+    } else if (inst->GetOpcode() == IR::Opcode::FPDiv32 && IsF32Imm(inst->Arg(0), 1.0f)) {
+        abs_v = inst->Arg(1);
+    } else {
+        return nullptr;
+    }
+    if (abs_v.IsImmediate() || abs_v.Inst()->GetOpcode() != IR::Opcode::FPAbs32) {
+        return nullptr;
+    }
+    const IR::Value ma_v = abs_v.Inst()->Arg(0);
+    if (ma_v.IsImmediate() || ma_v.Inst()->GetOpcode() != IR::Opcode::CubeFaceMa) {
+        return nullptr;
+    }
+    return ma_v.Inst();
+}
+
+static bool MatchCubeCoordOp(const IR::Value& coord, IR::Opcode expected_op,
+                             const IR::Inst*& out_op, const IR::Inst*& out_ma) {
+    IR::Value a{}, b{};
+    if (!UnwrapCubeAdd15(coord, a, b)) {
+        return false;
+    }
+    if (!a.IsImmediate() && a.Inst()->GetOpcode() == expected_op) {
+        if (const IR::Inst* ma = MatchRcpAbsCubeMa(b)) {
+            out_op = a.Inst();
+            out_ma = ma;
+            return true;
+        }
+    }
+    if (!b.IsImmediate() && b.Inst()->GetOpcode() == expected_op) {
+        if (const IR::Inst* ma = MatchRcpAbsCubeMa(a)) {
+            out_op = b.Inst();
+            out_ma = ma;
+            return true;
+        }
+    }
+    return false;
+}
+
+// bbport (BB_NATIVE_CUBE_BYPASS): when sampling a native Vulkan CubeArray image, recognize
+// the GCN V_CUBE{SC,TC,MA,ID} -> FMA(*, rcp(|ma|), 1.5) -> FixCubeCoords -> NativeCubeCoordinates
+// identity round-trip and feed (dx, dy, dz, cube_idx) directly to hardware cube sampling.
+static IR::Value TryBypassNativeCube(IR::IREmitter& ir, const IR::Value& s, const IR::Value& t,
+                                     const IR::Value& face) {
+    const IR::Inst *sc_inst{}, *ma1{}, *tc_inst{}, *ma2{};
+    if (!MatchCubeCoordOp(s, IR::Opcode::CubeFaceSc, sc_inst, ma1) ||
+        !MatchCubeCoordOp(t, IR::Opcode::CubeFaceTc, tc_inst, ma2)) {
+        return {};
+    }
+    if (!SameCubeVec3(sc_inst, ma1) || !SameCubeVec3(tc_inst, ma1) || !SameCubeVec3(ma2, ma1)) {
+        return {};
+    }
+    if (face.IsImmediate()) {
+        return {};
+    }
+    const IR::Inst* f_inst = face.Inst();
+    IR::F32 cube_idx{};
+    bool matched_face = false;
+    if (f_inst->GetOpcode() == IR::Opcode::CubeFaceId && SameCubeVec3(f_inst, ma1)) {
+        cube_idx = ir.Imm32(0.0f);
+        matched_face = true;
+    } else if (f_inst->GetOpcode() == IR::Opcode::FPAdd32) {
+        for (int side = 0; side < 2 && !matched_face; ++side) {
+            const IR::Value id_v = f_inst->Arg(side);
+            const IR::Value other = f_inst->Arg(1 - side);
+            if (id_v.IsImmediate() || id_v.Inst()->GetOpcode() != IR::Opcode::CubeFaceId ||
+                !SameCubeVec3(id_v.Inst(), ma1)) {
+                continue;
+            }
+            if (!other.IsImmediate() && other.Inst()->GetOpcode() == IR::Opcode::FPMul32) {
+                const IR::Inst* mul = other.Inst();
+                if (IsF32Imm(mul->Arg(1), 8.0f)) {
+                    cube_idx = IR::F32{mul->Arg(0)};
+                    matched_face = true;
+                } else if (IsF32Imm(mul->Arg(0), 8.0f)) {
+                    cube_idx = IR::F32{mul->Arg(1)};
+                    matched_face = true;
+                }
+            } else if (other.IsImmediate() && other.Type() == IR::Type::F32) {
+                const float f = other.F32();
+                if (f >= 0.0f && f < 65536.0f) {
+                    const u32 idx_u = static_cast<u32>(f / 8.0f);
+                    if (static_cast<float>(idx_u) * 8.0f == f) {
+                        cube_idx = ir.Imm32(static_cast<float>(idx_u));
+                        matched_face = true;
+                    }
+                }
+            }
+        }
+    } else if (f_inst->GetOpcode() == IR::Opcode::FPFma32) {
+        const IR::Value id_v = f_inst->Arg(2);
+        if (!id_v.IsImmediate() && id_v.Inst()->GetOpcode() == IR::Opcode::CubeFaceId &&
+            SameCubeVec3(id_v.Inst(), ma1)) {
+            if (IsF32Imm(f_inst->Arg(1), 8.0f)) {
+                cube_idx = IR::F32{f_inst->Arg(0)};
+                matched_face = true;
+            } else if (IsF32Imm(f_inst->Arg(0), 8.0f)) {
+                cube_idx = IR::F32{f_inst->Arg(1)};
+                matched_face = true;
+            }
+        }
+    }
+    if (!matched_face) {
+        return {};
+    }
+    return ir.CompositeConstruct(sc_inst->Arg(0), sc_inst->Arg(1), sc_inst->Arg(2), cube_idx);
+}
+
+IR::Value FixCubeCoords(IR::IREmitter& ir, const AmdGpu::Image& image, bool native_cube,
+                        const IR::Value& x, const IR::Value& y, const IR::Value& face) {
     if (!image.IsCube()) {
         return ir.CompositeConstruct(x, y, face);
+    }
+    if (native_cube) {
+        if (const IR::Value direct = TryBypassNativeCube(ir, x, y, face); !direct.IsEmpty()) {
+            return direct;
+        }
     }
     // AMD cube math results in coordinates in the range [1.0, 2.0]. We need
     // to convert this to the range [0.0, 1.0] to get correct results.
@@ -790,8 +957,8 @@ void PatchImageSampleArgs(IR::Inst& inst, Info& info, const ImageResource& image
         case AmdGpu::ImageType::Color2DArray: // x, y, slice
             addr_reg = addr_reg + 3;
             // Note we can use FixCubeCoords with fallthrough cases since it checks for image type.
-            return FixCubeCoords(ir, image, get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),
-                                 get_addr_reg(addr_reg - 1));
+            return FixCubeCoords(ir, image, image_res.native_cube, get_coord(addr_reg - 3, 0),
+                                 get_coord(addr_reg - 2, 1), get_addr_reg(addr_reg - 1));
         case AmdGpu::ImageType::Color3D: // x, y, z
             addr_reg = addr_reg + 3;
             return ir.CompositeConstruct(get_coord(addr_reg - 3, 0), get_coord(addr_reg - 2, 1),

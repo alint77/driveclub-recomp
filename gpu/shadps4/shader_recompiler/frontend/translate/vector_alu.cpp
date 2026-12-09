@@ -1421,6 +1421,14 @@ IR::F32 Translator::SelectCubeResult(const IR::F32& x, const IR::F32& y, const I
     return IR::F32{ir.Select(z_face_cond, z_res, ir.Select(y_face_cond, y_res, x_res))};
 }
 
+static bool NativeCubeBypassEnabled() {
+    static const bool on = [] {
+        const char* env = std::getenv("BB_NATIVE_CUBE_BYPASS");
+        return !env || env[0] != '0';
+    }();
+    return on;
+}
+
 void Translator::V_CUBEID_F32(const GcnInst& inst) {
     const auto x = GetSrc<IR::F32>(inst.src[0]);
     const auto y = GetSrc<IR::F32>(inst.src[1]);
@@ -1429,6 +1437,8 @@ void Translator::V_CUBEID_F32(const GcnInst& inst) {
     IR::F32 result;
     if (profile.supports_native_cube_calc) {
         result = ir.CubeFaceIndex(ir.CompositeConstruct(x, y, z));
+    } else if (profile.supports_native_cube_array && NativeCubeBypassEnabled()) {
+        result = ir.CubeFaceId(x, y, z);
     } else {
         const auto x_neg_cond{ir.FPLessThan(x, ir.Imm32(0.f))};
         const auto y_neg_cond{ir.FPLessThan(y, ir.Imm32(0.f))};
@@ -1447,6 +1457,12 @@ void Translator::V_CUBESC_F32(const GcnInst& inst) {
     const auto y = GetSrc<IR::F32>(inst.src[1]);
     const auto z = GetSrc<IR::F32>(inst.src[2]);
 
+    if (!profile.supports_native_cube_calc && profile.supports_native_cube_array &&
+        NativeCubeBypassEnabled()) {
+        SetDst(inst.dst[0], ir.CubeFaceSc(x, y, z));
+        return;
+    }
+
     const auto x_neg_cond{ir.FPLessThan(x, ir.Imm32(0.f))};
     const auto z_neg_cond{ir.FPLessThan(z, ir.Imm32(0.f))};
     const IR::F32 x_sc{ir.Select(x_neg_cond, z, ir.FPNeg(z))};
@@ -1462,6 +1478,12 @@ void Translator::V_CUBETC_F32(const GcnInst& inst) {
     const auto y = GetSrc<IR::F32>(inst.src[1]);
     const auto z = GetSrc<IR::F32>(inst.src[2]);
 
+    if (!profile.supports_native_cube_calc && profile.supports_native_cube_array &&
+        NativeCubeBypassEnabled()) {
+        SetDst(inst.dst[0], ir.CubeFaceTc(x, y, z));
+        return;
+    }
+
     const auto y_neg_cond{ir.FPLessThan(y, ir.Imm32(0.f))};
     const IR::F32 x_z_tc{ir.FPNeg(y)};
     const IR::F32 y_tc{ir.Select(y_neg_cond, ir.FPNeg(z), z)};
@@ -1474,6 +1496,12 @@ void Translator::V_CUBEMA_F32(const GcnInst& inst) {
     const auto x = GetSrc<IR::F32>(inst.src[0]);
     const auto y = GetSrc<IR::F32>(inst.src[1]);
     const auto z = GetSrc<IR::F32>(inst.src[2]);
+
+    if (!profile.supports_native_cube_calc && profile.supports_native_cube_array &&
+        NativeCubeBypassEnabled()) {
+        SetDst(inst.dst[0], ir.CubeFaceMa(x, y, z));
+        return;
+    }
 
     const auto two{ir.Imm32(2.f)};
     const IR::F32 x_major_axis{ir.FPMul(x, two)};

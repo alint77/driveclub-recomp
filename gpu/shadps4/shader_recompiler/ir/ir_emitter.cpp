@@ -2170,6 +2170,22 @@ void IREmitter::ImageWrite(const Value& handle, const Value& coords, const U32& 
     return Inst<F32>(Opcode::CubeFaceIndex, cube_coords);
 }
 
+[[nodiscard]] F32 IREmitter::CubeFaceId(const F32& x, const F32& y, const F32& z) {
+    return Inst<F32>(Opcode::CubeFaceId, x, y, z);
+}
+
+[[nodiscard]] F32 IREmitter::CubeFaceSc(const F32& x, const F32& y, const F32& z) {
+    return Inst<F32>(Opcode::CubeFaceSc, x, y, z);
+}
+
+[[nodiscard]] F32 IREmitter::CubeFaceTc(const F32& x, const F32& y, const F32& z) {
+    return Inst<F32>(Opcode::CubeFaceTc, x, y, z);
+}
+
+[[nodiscard]] F32 IREmitter::CubeFaceMa(const F32& x, const F32& y, const F32& z) {
+    return Inst<F32>(Opcode::CubeFaceMa, x, y, z);
+}
+
 // Debug print maps to SPIRV's NonSemantic DebugPrintf instruction
 // Renderdoc will hook in its own implementation of the SPIRV instruction
 // Renderdoc accepts format specifiers, e.g. %u, listed here:

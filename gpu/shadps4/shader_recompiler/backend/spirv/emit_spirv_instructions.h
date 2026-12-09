@@ -469,6 +469,10 @@ Id EmitImageAtomicExchange32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id co
 Id EmitImageAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
                             Id cmp_value);
 Id EmitCubeFaceIndex(EmitContext& ctx, IR::Inst* inst, Id cube_coords);
+Id EmitCubeFaceId(EmitContext& ctx, Id x, Id y, Id z);
+Id EmitCubeFaceSc(EmitContext& ctx, Id x, Id y, Id z);
+Id EmitCubeFaceTc(EmitContext& ctx, Id x, Id y, Id z);
+Id EmitCubeFaceMa(EmitContext& ctx, Id x, Id y, Id z);
 Id EmitLaneId(EmitContext& ctx);
 Id EmitWarpId(EmitContext& ctx);
 Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index);

@@ -410,6 +410,10 @@ public:
                     const U32& multisampling, const Value& color, TextureInstInfo info);
 
     [[nodiscard]] F32 CubeFaceIndex(const Value& cube_coords);
+    [[nodiscard]] F32 CubeFaceId(const F32& x, const F32& y, const F32& z);
+    [[nodiscard]] F32 CubeFaceSc(const F32& x, const F32& y, const F32& z);
+    [[nodiscard]] F32 CubeFaceTc(const F32& x, const F32& y, const F32& z);
+    [[nodiscard]] F32 CubeFaceMa(const F32& x, const F32& y, const F32& z);
 
     void EmitVertex();
     void EmitPrimitive();

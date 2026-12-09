@@ -235,7 +235,7 @@ Id EmitImageSampleExplicitLod(EmitContext &ctx, IR::Inst *inst, u32 handle,
   const Id sampler = ctx.OpLoad(ctx.sampler_type, ctx.samplers[handle >> 16]);
   const Id sampled_image =
       ctx.OpSampledImage(texture.sampled_type, image, sampler);
-  if (texture.native_cube) {
+  if (texture.native_cube && inst->Arg(1).Type() != IR::Type::F32x4) {
     coords = NativeCubeCoordinates(ctx, coords);
   }
   ImageOperands operands;
@@ -449,6 +449,19 @@ Id EmitCubeFaceIndex(EmitContext& ctx, IR::Inst* inst, Id cube_coords) {
     } else {
         UNREACHABLE_MSG("SPIR-V Instruction");
     }
+}
+
+Id EmitCubeFaceId(EmitContext&, Id, Id, Id) {
+    UNREACHABLE_MSG("CubeFaceId must be lowered before SPIR-V emission");
+}
+Id EmitCubeFaceSc(EmitContext&, Id, Id, Id) {
+    UNREACHABLE_MSG("CubeFaceSc must be lowered before SPIR-V emission");
+}
+Id EmitCubeFaceTc(EmitContext&, Id, Id, Id) {
+    UNREACHABLE_MSG("CubeFaceTc must be lowered before SPIR-V emission");
+}
+Id EmitCubeFaceMa(EmitContext&, Id, Id, Id) {
+    UNREACHABLE_MSG("CubeFaceMa must be lowered before SPIR-V emission");
 }
 
 } // namespace Shader::Backend::SPIRV
