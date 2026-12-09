@@ -214,15 +214,26 @@ public:
     [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
 
     /// bbport: whether UpdateImage has nothing to do for this image (its fast path).
-    [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
-        const Image& image = slot_images[image_id];
+    [[nodiscard]] u64 CurrentGcTick() const noexcept {
+        return gc_tick;
+    }
+
+    [[nodiscard]] u64 SamplerGeneration() const noexcept {
+        return sampler_generation.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] static bool IsImageUpToDate(const Image& image, u64 tick) noexcept {
         const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
                               .load(std::memory_order_acquire);
         constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
         constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
         return (flags & (Dirty | Registered)) == Registered &&
                image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
-               image.lru_touched_tick <= gc_tick && (gc_tick - image.lru_touched_tick) < 8;
+               image.lru_touched_tick <= tick && (tick - image.lru_touched_tick) < 8;
+    }
+
+    [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
+        return IsImageUpToDate(slot_images[image_id], gc_tick);
     }
 
     /// Updates image contents if it was modified by CPU.

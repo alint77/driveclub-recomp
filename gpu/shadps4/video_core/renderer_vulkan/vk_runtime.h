@@ -56,6 +56,33 @@ public:
                  vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access,
                  std::optional<VideoCore::SubresourceRange> subres_range = {});
 
+    /// bbport: inline fast path for read-only sampled images already in the target layout and
+    /// access state (avoids out-of-line Transit + SceneTargets::NativeAccess on ~99% of binds).
+    [[nodiscard]] bool TransitSampledRead(VideoCore::Image& image, vk::ImageLayout dst_layout,
+                                          const VideoCore::SubresourceRange& subres_range,
+                                          bool* fast_hit = nullptr) {
+        if (!image_access_hook && !image.scene_proxy) [[likely]] {
+            auto* backing = image.backing;
+            if (backing->subresource_states.empty()) [[likely]] {
+                const auto& st = backing->state;
+                if (st.layout == dst_layout &&
+                    st.access_mask == vk::AccessFlagBits2::eShaderRead &&
+                    static_cast<bool>(st.pl_stage & vk::PipelineStageFlagBits2::eAllCommands)) [[likely]] {
+                    ++backing->access_epoch;
+                    if (fast_hit) {
+                        *fast_hit = true;
+                    }
+                    return false;
+                }
+            }
+        }
+        if (fast_hit) {
+            *fast_hit = false;
+        }
+        return Transit(&image, dst_layout, vk::PipelineStageFlagBits2::eAllCommands,
+                       vk::AccessFlagBits2::eShaderRead, subres_range);
+    }
+
     /// BB_GPU_PROFILE: a profiler segment for a transfer of `image` while it lives; the
     /// segment it interrupted continues afterwards.
     class TransferMark {

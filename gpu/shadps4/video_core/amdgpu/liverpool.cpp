@@ -677,8 +677,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
                     // Without the drain: a WriteData/DMA still queued for the recording thread must not land
                     // over this dump later (write order), and the range is recorded so that any resource read
                     // live that overlaps it turns the drain back on (BbStats::CheckCeConflict).
-                    rasterizer->WaitQueuedMemoryWrites();
                     const u64 dst = dump_const->Address<u64>();
+                    rasterizer->WaitQueuedMemoryWritesForRange(dst, dump_const->Size());
                     BbStats::NoteCeDump(dst, dump_const->Size());
                 }
             }
@@ -1440,7 +1440,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const bool to_memory = dma_data->dst_sel == DmaDataDst::Memory ||
                                        dma_data->dst_sel == DmaDataDst::MemoryUsingL2;
                 if (rasterizer->RunInOrder(&RunDmaData, dma_data, sizeof(PM4DmaData),
-                                           BbToggle::PipelinedMemoryWrites, to_memory) &&
+                                           BbToggle::PipelinedMemoryWrites, to_memory,
+                                           to_memory ? dma_data->DstAddress<VAddr>() : 0,
+                                           to_memory ? dma_data->NumBytes() : 0, 2) &&
                     to_memory) {
                     rasterizer->NotePendingGpuWrite(dma_data->DstAddress<VAddr>(),
                                                     dma_data->NumBytes());
@@ -1457,7 +1459,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                            (count - 2) * sizeof(u32),
                                            BbWriteLog::WriteDataIntent);
                     if (rasterizer->RunInOrder(&RunWriteData, header, (count + 1) * sizeof(u32),
-                                               BbToggle::PipelinedMemoryWrites)) {
+                                               BbToggle::PipelinedMemoryWrites, true,
+                                               write_data->Address<VAddr>(),
+                                               (count - 2) * sizeof(u32), 1)) {
                         NotePendingWrite(*write_data, (count - 2) * sizeof(u32));
                         rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(),
                                                         (count - 2) * sizeof(u32));
@@ -1814,7 +1818,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                     }
                 }
                 if (rasterizer->RunInOrder(&RunDmaData, dma_data, sizeof(PM4DmaData),
-                                           BbToggle::PipelinedMemoryWrites, to_memory) &&
+                                           BbToggle::PipelinedMemoryWrites, to_memory,
+                                           to_memory ? dma_data->DstAddress<VAddr>() : 0,
+                                           to_memory ? dma_data->NumBytes() : 0, 2) &&
                     to_memory) {
                     rasterizer->NotePendingGpuWrite(dma_data->DstAddress<VAddr>(), dma_data->NumBytes());
                 }
@@ -1953,7 +1959,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                 const u32 data_size = (header->type3.count.Value() - 2) * 4;
                 if (rasterizer->RunInOrder(&RunWriteData, header,
                                            (header->type3.NumWords() + 1) * sizeof(u32),
-                                           BbToggle::PipelinedMemoryWrites)) {
+                                           BbToggle::PipelinedMemoryWrites, true,
+                                           write_data->Address<VAddr>(), data_size, 1)) {
                     NotePendingWrite(*write_data, data_size);
                     rasterizer->NotePendingGpuWrite(write_data->Address<VAddr>(), data_size);
                 }
@@ -2002,10 +2009,29 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         case PM4ItOpcode::ReleaseMem: {
             if (rasterizer && ComputeInOrder()) {
                 ComputeReleaseMem task{*reinterpret_cast<const PM4CmdReleaseMem*>(header), queue.pipe_id};
+                const auto& release = task.packet;
+                u64 rel_size = 0;
+                switch (release.data_sel.Value()) {
+                case DataSelect::Data32Low:
+                    rel_size = 4;
+                    break;
+                case DataSelect::Data64:
+                case DataSelect::GpuClock64:
+                case DataSelect::PerfCounter:
+                    rel_size = 8;
+                    break;
+                case DataSelect::GdsMemStore:
+                    rel_size = static_cast<u64>(release.num_dw) * sizeof(u32);
+                    break;
+                default:
+                    rel_size = 0;
+                    break;
+                }
+                const VAddr rel_addr = rel_size ? release.Address<VAddr>() : 0;
                 if (rasterizer->RunInOrder(&RunComputeReleaseMem, &task, sizeof(task),
-                                           BbToggle::PipelinedMemoryWrites)) {
+                                           BbToggle::PipelinedMemoryWrites, rel_size > 0, rel_addr,
+                                           rel_size, 3)) {
                     // Waits on the label before the recording thread writes it see the value to come.
-                    const auto& release = task.packet;
                     if (release.data_sel.Value() == DataSelect::Data32Low ||
                         release.data_sel.Value() == DataSelect::Data64) {
                         const bool wide = release.data_sel.Value() == DataSelect::Data64;

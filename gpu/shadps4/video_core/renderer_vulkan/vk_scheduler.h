@@ -762,7 +762,7 @@ public:
     void PopPendingOperations();
 
     /// Starts a new rendering scope with provided state.
-    void BeginRendering(const RenderState& new_state);
+    void BeginRendering(const RenderState& new_state, u64 known_pass_seq = 0);
 
     /// Ends current rendering scope.
     void EndRendering();
@@ -825,8 +825,269 @@ public:
         // over-approximating only keeps the Reflex boundary flush, never drops recorded work.
         has_recorded_work = true;
         InvalidateGraphicsPushDescriptors();
+        InvalidateGraphicsBinds(false);
+        InvalidateComputePipeline(false);
+        if (SkipRedundantBindsMode() == 2) [[unlikely]] {
+            recorder_bind_shadow.ResetAll();
+        }
         return current_cmdbuf;
     }
+
+    static int SkipRedundantBindsMode() noexcept {
+        static const int mode = [] {
+            const char* env = std::getenv("BB_SKIP_REDUNDANT_BINDS");
+            return env ? std::atoi(env) : 1;
+        }();
+        return mode;
+    }
+
+    void InvalidateGraphicsBinds(bool notify_recorder = true) {
+        bound_graphics_pipeline = vk::Pipeline{};
+        bound_vertex_input.valid = false;
+        bound_vertex_buffers.valid = false;
+        bound_index_buffer.valid = false;
+        if (notify_recorder && SkipRedundantBindsMode() == 2) [[unlikely]] {
+            Record([this](vk::CommandBuffer) { recorder_bind_shadow.ResetGraphics(); });
+        }
+    }
+
+    void InvalidateComputePipeline(bool notify_recorder = true) {
+        bound_compute_pipeline = vk::Pipeline{};
+        if (notify_recorder && SkipRedundantBindsMode() == 2) [[unlikely]] {
+            Record([this](vk::CommandBuffer) { recorder_bind_shadow.compute_pipeline = vk::Pipeline{}; });
+        }
+    }
+
+    [[nodiscard]] bool NeedBindGraphicsPipeline(vk::Pipeline handle) noexcept {
+        if (SkipRedundantBindsMode() == 0) {
+            return true;
+        }
+        if (bound_graphics_pipeline == handle) {
+            ++bind_skip_stats.gfx_pipe_skipped;
+            return false;
+        }
+        bound_graphics_pipeline = handle;
+        ++bind_skip_stats.gfx_pipe_emitted;
+        return true;
+    }
+
+    [[nodiscard]] bool NeedBindComputePipeline(vk::Pipeline handle) noexcept {
+        if (SkipRedundantBindsMode() == 0) {
+            return true;
+        }
+        if (bound_compute_pipeline == handle) {
+            ++bind_skip_stats.cs_pipe_skipped;
+            return false;
+        }
+        bound_compute_pipeline = handle;
+        ++bind_skip_stats.cs_pipe_emitted;
+        return true;
+    }
+
+    [[nodiscard]] bool NeedBindIndexBuffer(vk::Buffer handle, u64 offset,
+                                           vk::IndexType type) noexcept {
+        if (SkipRedundantBindsMode() == 0) {
+            return true;
+        }
+        if (bound_index_buffer.valid && bound_index_buffer.handle == handle &&
+            bound_index_buffer.offset == offset && bound_index_buffer.type == type) {
+            ++bind_skip_stats.ibo_skipped;
+            return false;
+        }
+        bound_index_buffer = {handle, offset, type, true};
+        ++bind_skip_stats.ibo_emitted;
+        return true;
+    }
+
+    [[nodiscard]] bool NeedSetVertexInput(
+        std::span<const vk::VertexInputBindingDescription2EXT> bindings,
+        std::span<const vk::VertexInputAttributeDescription2EXT> attributes) noexcept {
+        if (SkipRedundantBindsMode() == 0) {
+            return true;
+        }
+        const u32 nb = static_cast<u32>(bindings.size());
+        const u32 na = static_cast<u32>(attributes.size());
+        if (bound_vertex_input.valid && bound_vertex_input.num_bindings == nb &&
+            bound_vertex_input.num_attributes == na) {
+            bool same = true;
+            for (u32 i = 0; i < nb; ++i) {
+                const auto& a = bindings[i];
+                const auto& b = bound_vertex_input.bindings[i];
+                if (a.binding != b.binding || a.stride != b.stride ||
+                    a.inputRate != b.inputRate || a.divisor != b.divisor) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                for (u32 i = 0; i < na; ++i) {
+                    const auto& a = attributes[i];
+                    const auto& b = bound_vertex_input.attributes[i];
+                    if (a.location != b.location || a.binding != b.binding ||
+                        a.format != b.format || a.offset != b.offset) {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if (same) {
+                ++bind_skip_stats.vinput_skipped;
+                return false;
+            }
+        }
+        if (nb <= bound_vertex_input.bindings.size() && na <= bound_vertex_input.attributes.size()) {
+            for (u32 i = 0; i < nb; ++i) {
+                const auto& a = bindings[i];
+                bound_vertex_input.bindings[i] = {a.binding, a.stride, a.inputRate, a.divisor};
+            }
+            for (u32 i = 0; i < na; ++i) {
+                const auto& a = attributes[i];
+                bound_vertex_input.attributes[i] = {a.location, a.binding, a.format, a.offset};
+            }
+            bound_vertex_input.num_bindings = nb;
+            bound_vertex_input.num_attributes = na;
+            bound_vertex_input.valid = true;
+        } else {
+            bound_vertex_input.valid = false;
+        }
+        ++bind_skip_stats.vinput_emitted;
+        return true;
+    }
+
+    [[nodiscard]] bool NeedBindVertexBuffers(const vk::Buffer* buffers,
+                                             const vk::DeviceSize* offsets,
+                                             const vk::DeviceSize* sizes,
+                                             const vk::DeviceSize* strides, u32 count,
+                                             bool has_sizes_strides) noexcept {
+        if (SkipRedundantBindsMode() == 0) {
+            return true;
+        }
+        if (bound_vertex_buffers.valid &&
+            bound_vertex_buffers.has_sizes_strides == has_sizes_strides &&
+            bound_vertex_buffers.count >= count) {
+            bool same = true;
+            for (u32 i = 0; i < count; ++i) {
+                if (bound_vertex_buffers.buffers[i] != buffers[i] ||
+                    bound_vertex_buffers.offsets[i] != offsets[i]) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same && has_sizes_strides) {
+                for (u32 i = 0; i < count; ++i) {
+                    if (bound_vertex_buffers.sizes[i] != sizes[i] ||
+                        bound_vertex_buffers.strides[i] != strides[i]) {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if (same) {
+                ++bind_skip_stats.vbo_skipped;
+                return false;
+            }
+        }
+        if (count <= bound_vertex_buffers.buffers.size()) {
+            if (!bound_vertex_buffers.valid ||
+                bound_vertex_buffers.has_sizes_strides != has_sizes_strides ||
+                count > bound_vertex_buffers.count) {
+                bound_vertex_buffers.count = count;
+            }
+            for (u32 i = 0; i < count; ++i) {
+                bound_vertex_buffers.buffers[i] = buffers[i];
+                bound_vertex_buffers.offsets[i] = offsets[i];
+            }
+            if (has_sizes_strides) {
+                for (u32 i = 0; i < count; ++i) {
+                    bound_vertex_buffers.sizes[i] = sizes[i];
+                    bound_vertex_buffers.strides[i] = strides[i];
+                }
+            }
+            bound_vertex_buffers.has_sizes_strides = has_sizes_strides;
+            bound_vertex_buffers.valid = true;
+        } else {
+            bound_vertex_buffers.valid = false;
+        }
+        ++bind_skip_stats.vbo_emitted;
+        return true;
+    }
+
+    struct BindSkipStats {
+        u64 gfx_pipe_skipped = 0, gfx_pipe_emitted = 0;
+        u64 cs_pipe_skipped = 0, cs_pipe_emitted = 0;
+        u64 vinput_skipped = 0, vinput_emitted = 0;
+        u64 vbo_skipped = 0, vbo_emitted = 0;
+        u64 ibo_skipped = 0, ibo_emitted = 0;
+        std::atomic<u64> verify_checks{0};
+        std::atomic<u64> verify_mismatches{0};
+    };
+
+    struct BoundIndexState {
+        vk::Buffer handle{};
+        u64 offset = 0;
+        vk::IndexType type{};
+        bool valid = false;
+    };
+    struct CompactVertexBinding {
+        u32 binding = 0;
+        u32 stride = 0;
+        vk::VertexInputRate inputRate{};
+        u32 divisor = 0;
+    };
+    struct CompactVertexAttribute {
+        u32 location = 0;
+        u32 binding = 0;
+        vk::Format format{};
+        u32 offset = 0;
+    };
+    struct BoundVertexInputCompact {
+        std::array<CompactVertexBinding, 32> bindings{};
+        std::array<CompactVertexAttribute, 32> attributes{};
+        u32 num_bindings = 0;
+        u32 num_attributes = 0;
+        bool valid = false;
+    };
+    struct BoundVertexInputState {
+        std::array<vk::VertexInputBindingDescription2EXT, 32> bindings{};
+        std::array<vk::VertexInputAttributeDescription2EXT, 32> attributes{};
+        u32 num_bindings = 0;
+        u32 num_attributes = 0;
+        bool valid = false;
+    };
+    struct BoundVertexBuffersState {
+        std::array<vk::Buffer, 32> buffers{};
+        std::array<vk::DeviceSize, 32> offsets{};
+        std::array<vk::DeviceSize, 32> sizes{};
+        std::array<vk::DeviceSize, 32> strides{};
+        u32 count = 0;
+        bool has_sizes_strides = false;
+        bool valid = false;
+    };
+    /// bbport: BB_SKIP_REDUNDANT_BINDS=2 recorder-thread shadow of the actual commands emitted.
+    struct RecorderBindShadow {
+        vk::Pipeline graphics_pipeline{};
+        vk::Pipeline compute_pipeline{};
+        BoundIndexState index_buffer{};
+        BoundVertexInputState vertex_input{};
+        BoundVertexBuffersState vertex_buffers{};
+        void ResetGraphics() noexcept {
+            graphics_pipeline = vk::Pipeline{};
+            index_buffer.valid = false;
+            vertex_input.valid = false;
+            vertex_buffers.valid = false;
+        }
+        void ResetAll() noexcept {
+            ResetGraphics();
+            compute_pipeline = vk::Pipeline{};
+        }
+    };
+    RecorderBindShadow& GetRecorderBindShadow() noexcept {
+        return recorder_bind_shadow;
+    }
+    BindSkipStats& GetBindSkipStats() noexcept {
+        return bind_skip_stats;
+    }
+    void MaybeLogBindSkipStats() noexcept;
 
     void InvalidateGraphicsPushDescriptors() noexcept {
         graphics_push_memo.Reset();
@@ -953,6 +1214,11 @@ public:
         return is_rendering && render_state == state;
     }
 
+    /// bbport (BB_RT_FAST): non-zero sequence id of the currently open render pass, or 0 if none.
+    [[nodiscard]] u64 ActivePassSeq() const noexcept {
+        return active_pass_seq;
+    }
+
     /// Whether BeginRendering(state) would start a new render pass.
     [[nodiscard]] bool WillBeginRendering(const RenderState& state) const {
         return !(is_rendering && render_state == state);
@@ -1046,6 +1312,13 @@ private:
     SubmitFunc on_submit{};
     vk::CommandBuffer current_cmdbuf;
     GraphicsPushMemo graphics_push_memo;
+    vk::Pipeline bound_graphics_pipeline{};
+    vk::Pipeline bound_compute_pipeline{};
+    BoundIndexState bound_index_buffer{};
+    BoundVertexInputCompact bound_vertex_input{};
+    BoundVertexBuffersState bound_vertex_buffers{};
+    RecorderBindShadow recorder_bind_shadow{};
+    BindSkipStats bind_skip_stats{};
     /// bbport: the recording identity state machine (see vk_reflex.h). It applies an accepted
     /// submission identity immediately and keeps it across every allocation of that submission.
     Reflex::RecordingIdentity recording_id;
@@ -1068,6 +1341,8 @@ private:
     std::jthread priority_pending_ops_thread;
     RenderState render_state;
     bool is_rendering = false;
+    u64 render_pass_seq = 0;
+    u64 active_pass_seq = 0;
     // bbport: threaded recording
     std::unique_ptr<RecordChunk> record_chunk;
     std::vector<std::unique_ptr<RecordChunk>> full_chunks;

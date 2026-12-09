@@ -77,13 +77,15 @@ Scheduler::~Scheduler() {
 #endif
 }
 
-void Scheduler::BeginRendering(const RenderState& new_state) {
+void Scheduler::BeginRendering(const RenderState& new_state, u64 known_pass_seq) {
     BB_PIPE_CHECK_OBJ("Scheduler::BeginRendering", static_cast<const void*>(this));
-    if (is_rendering && render_state == new_state) {
+    if (is_rendering &&
+        ((known_pass_seq != 0 && active_pass_seq == known_pass_seq) || render_state == new_state)) {
         return;
     }
     EndRendering();
     is_rendering = true;
+    active_pass_seq = ++render_pass_seq;
     render_state = new_state;
     if (render_state.num_color_attachments > 0) {
         BbFrame::NoteRender(render_state.width, render_state.height);
@@ -167,6 +169,23 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
     };
 
+    // bbport (BB_RT_FAST): clear flags were consumed by the eClear loadOp above; normalize
+    // render_state so the next draw in the same pass (with is_clear=0) stays in this render pass
+    // instead of spuriously ending and re-beginning it.
+    static const bool rt_fast = [] {
+        const char* env = std::getenv("BB_RT_FAST");
+        return !(env && env[0] == '0');
+    }();
+    if (rt_fast) {
+        for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
+            render_state.color_attachments[i].is_clear = 0;
+            render_state.color_attachments[i].clear_value = {};
+        }
+        render_state.depth_stencil_attachment.depth_clear = false;
+        render_state.depth_stencil_attachment.stencil_clear = false;
+        render_state.depth_stencil_attachment.clear_value = {};
+    }
+
     if (!recording_threaded) {
         current_cmdbuf.beginRendering(rendering_info);
         return;
@@ -191,6 +210,7 @@ void Scheduler::EndRendering() {
         return;
     }
     is_rendering = false;
+    active_pass_seq = 0;
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
 }
 
@@ -519,9 +539,63 @@ void Scheduler::BeginRecordingState() {
     Reflex::SetRecordingFrameId(recording_id.RecordingId());
     has_recorded_work = false;
     InvalidateGraphicsPushDescriptors();
+    InvalidateGraphicsBinds(false);
+    InvalidateComputePipeline(false);
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
     dynamic_state.Invalidate();
+}
+
+void Scheduler::MaybeLogBindSkipStats() noexcept {
+    const int mode = SkipRedundantBindsMode();
+#if BB_NVTX
+    static const bool log = (mode == 2) || (std::getenv("BB_B_PHASES") != nullptr);
+#else
+    static const bool log = (mode == 2);
+#endif
+    if (!log) {
+        return;
+    }
+    auto& s = bind_skip_stats;
+    const u64 total = s.gfx_pipe_skipped + s.gfx_pipe_emitted;
+    if ((total & 0x3FF) != 0) {
+        return;
+    }
+    static auto window = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - window < std::chrono::seconds(2)) {
+        return;
+    }
+    window = now;
+    auto pct = [](u64 sk, u64 em) -> double {
+        const u64 t = sk + em;
+        return t ? 100.0 * double(sk) / double(t) : 0.0;
+    };
+    std::printf("Bind skip (BB_SKIP_REDUNDANT_BINDS=%d): gfxPipe %.1f%% (%llu/%llu) "
+                "csPipe %.1f%% (%llu/%llu) vInput %.1f%% (%llu/%llu) "
+                "vbo %.1f%% (%llu/%llu) ibo %.1f%% (%llu/%llu)",
+                mode, pct(s.gfx_pipe_skipped, s.gfx_pipe_emitted),
+                static_cast<unsigned long long>(s.gfx_pipe_skipped),
+                static_cast<unsigned long long>(s.gfx_pipe_skipped + s.gfx_pipe_emitted),
+                pct(s.cs_pipe_skipped, s.cs_pipe_emitted),
+                static_cast<unsigned long long>(s.cs_pipe_skipped),
+                static_cast<unsigned long long>(s.cs_pipe_skipped + s.cs_pipe_emitted),
+                pct(s.vinput_skipped, s.vinput_emitted),
+                static_cast<unsigned long long>(s.vinput_skipped),
+                static_cast<unsigned long long>(s.vinput_skipped + s.vinput_emitted),
+                pct(s.vbo_skipped, s.vbo_emitted),
+                static_cast<unsigned long long>(s.vbo_skipped),
+                static_cast<unsigned long long>(s.vbo_skipped + s.vbo_emitted),
+                pct(s.ibo_skipped, s.ibo_emitted),
+                static_cast<unsigned long long>(s.ibo_skipped),
+                static_cast<unsigned long long>(s.ibo_skipped + s.ibo_emitted));
+    if (mode == 2) {
+        std::printf(" | verify: %llu checked, %llu mismatches",
+                    static_cast<unsigned long long>(s.verify_checks.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(s.verify_mismatches.load(std::memory_order_relaxed)));
+    }
+    std::printf("\n");
+    std::fflush(stdout);
 }
 
 void Scheduler::BeginCommandBuffer() {
@@ -530,6 +604,9 @@ void Scheduler::BeginCommandBuffer() {
     };
     current_cmdbuf = command_pool.Commit();
     Check(current_cmdbuf.begin(begin_info));
+    if (SkipRedundantBindsMode() == 2) [[unlikely]] {
+        recorder_bind_shadow.ResetAll();
+    }
 }
 
 void Scheduler::AllocateWorkerCommandBuffers() {

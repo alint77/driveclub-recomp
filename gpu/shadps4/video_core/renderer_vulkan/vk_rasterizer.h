@@ -169,10 +169,18 @@ public:
     /// `writes_guest_memory`: a PipelinedMemoryWrites task that writes guest memory, so the next
     /// pipeline selection waits for it (WaitQueuedMemoryWrites); a flip signal or a DMA into GDS does not.
     bool RunInOrder(OrderedTask task, const void* data, u32 size,
-                    u64 toggle = BbToggle::PipelinedTasks, bool writes_guest_memory = true);
+                    u64 toggle = BbToggle::PipelinedTasks, bool writes_guest_memory = true,
+                    VAddr write_addr = 0, u64 write_size = 0, u8 write_kind = 0);
     /// bbport: stage A, before a pipeline selection: WriteData/DMA queued for stage B may write the
     /// descriptor tables the selection walks; wait until stage B has run the last one.
     void WaitQueuedMemoryWrites();
+    /// bbport (BB_RANGE_MEMWAIT): wait only for queued memory writes overlapping [address, address+size).
+    void WaitQueuedMemoryWritesForRange(VAddr address, u64 size);
+    /// bbport (BB_RANGE_MEMWAIT): wait only if a queued memory write overlaps the current draw's /
+    /// dispatch's shader binary or user-data guest pointers. Returns true in verify mode (=2) when
+    /// an active queued write was skipped and the caller should verify the selection after waiting.
+    bool WaitQueuedMemoryWritesForDraw();
+    bool WaitQueuedMemoryWritesForDispatch();
     u64 last_memory_task = 0;
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
     /// recording thread has run everything before a position.
@@ -260,7 +268,7 @@ public:
 
 private:
     void PrepareRenderState(const GraphicsPipeline* pipeline);
-    RenderState BeginRendering(const GraphicsPipeline* pipeline);
+    const RenderState& BeginRendering(const GraphicsPipeline* pipeline);
     RenderState BeginRenderingFull(const GraphicsPipeline* pipeline);
     /// bbport: a draw continuing the open render pass with the same inputs gets the same render
     /// state (RenderStateMemo); nothing can have broken the pass in between (barriers, copies and
@@ -268,6 +276,7 @@ private:
     struct BeginSignature {
         std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS + 1> ids{};
         std::array<VideoCore::ImageViewInfo, AmdGpu::NUM_COLOR_BUFFERS + 1> views{};
+        std::array<std::pair<VAddr, VAddr>, AmdGpu::NUM_COLOR_BUFFERS + 1> guest_ranges{};
         u32 mrt_mask = 0;
         u32 num_samples = 0;
         std::array<u8, AmdGpu::NUM_COLOR_BUFFERS> color_samples{};
@@ -281,14 +290,17 @@ private:
         bool stencil_valid = false;
         bool operator==(const BeginSignature&) const = default;
     };
-    BeginSignature MakeBeginSignature(const GraphicsPipeline* pipeline) const;
+    BeginSignature MakeBeginSignature(const GraphicsPipeline* pipeline);
     struct BeginMemo {
         bool valid = false;
+        u64 pass_seq = 0;
         BeginSignature signature;
         RenderState state;
         u32 scene_size = 0;
         std::array<float, 2> target_scale{};
     } begin_memo;
+    RenderState last_render_state{};
+    bool last_begin_hit = false;
     u64 begin_memo_hits = 0, begin_memo_misses = 0;
     /// bbport: inputs of the last UpdateDynamicState: the register words its five
     /// Update* functions read, and the members they use. Equal inputs give equal dynamic state, which is still
@@ -375,15 +387,31 @@ private:
                       Shader::Backend::Bindings& binding, u32& write_index, u32 sampler0 = 0);
     /// bbport: a stage's resolved textures remembered by its prepared T# hashes
     /// (TextureSetMemo): a hit only redoes the per-draw effects (binding flags, transitions).
+    /// Compact 32-byte entry: guest_begin/guest_end live in cold texture_set_ranges (only read on
+    /// rare revalidation) so the hot table stays ~2.8 MiB instead of 39 MiB (fits in L3).
     struct TextureSetEntry {
-        VideoCore::ImageId id{}; ///< after the depth redirect; null descriptor when invalid
-        vk::ImageView view;
+        vk::ImageView view{};
         const void* backing = nullptr;
-        VideoCore::SubresourceRange range;
+        VideoCore::ImageId id{}; ///< after the depth redirect; null descriptor when invalid
+        u16 base_layer = 0;
+        u16 num_layers = 0;
+        u8 base_level = 0;
+        u8 num_levels = 0;
         bool proxy = false; ///< sampled from the scene proxy (view: SampleProxy on each use)
-        /// bbport: the guest memory the binding resolved from and to (the T# and the image found), for
-        /// TextureCache::MembershipChangedIn: a set survives image changes elsewhere.
-        VAddr guest_begin = 0, guest_end = 0;
+        bool is_depth = false;
+
+        [[nodiscard]] VideoCore::SubresourceRange Range() const noexcept {
+            return VideoCore::SubresourceRange{
+                .base = {base_level, base_layer},
+                .extent = {num_levels, num_layers},
+            };
+        }
+        void SetRange(const VideoCore::SubresourceRange& r) noexcept {
+            base_level = static_cast<u8>(r.base.level);
+            num_levels = static_cast<u8>(r.extent.levels);
+            base_layer = static_cast<u16>(r.base.layer);
+            num_layers = static_cast<u16>(r.extent.layers);
+        }
     };
     struct TextureSet {
         u64 key = 0;
@@ -396,14 +424,37 @@ private:
         std::array<u64, MaxImages> hashes{};
         std::array<TextureSetEntry, MaxImages> entries{};
     };
-    std::array<TextureSet, 32768> texture_sets{};
+    struct TextureSetRanges {
+        std::array<std::pair<VAddr, VAddr>, TextureSet::MaxImages> bounds{};
+    };
+    static constexpr u32 TextureSetWays = 2;
+    static constexpr u32 TextureSetBuckets = 4096;
+    std::array<TextureSet, TextureSetBuckets * TextureSetWays> texture_sets{};
+    std::array<TextureSetRanges, TextureSetBuckets * TextureSetWays> texture_set_ranges{};
     struct TextureSetScope {
         u64 stamp;
         std::array<VideoCore::TextureCache::MemoPageEpochs::Range, TextureSet::MaxImages> ranges{};
         std::array<u64, TextureSet::MaxImages> uids{};
     };
-    std::array<std::unique_ptr<TextureSetScope>, std::tuple_size_v<decltype(texture_sets)>>
+    std::array<std::unique_ptr<TextureSetScope>, TextureSetBuckets * TextureSetWays>
         texture_set_scopes{};
+    /// bbport: L1-resident direct-mapped sampler memo (BB_TEX_FAST): avoids out-of-line
+    /// TextureCache::GetSampler calls, Windows TLS lookups, and per-sampler atomic loads.
+    struct LocalSamplerMemo {
+        u64 generation = ~0ull;
+        u64 tick = ~0ull;
+        VAddr ta_bc_base = 0;
+        u64 s0 = 0;
+        u64 s1 = 0;
+        u32 lod_bits = 0;
+        u32 flags = 0;
+        vk::Sampler handle{};
+    };
+    std::array<LocalSamplerMemo, 128> local_sampler_memo{};
+    u64 sampler_set_hits = 0, sampler_set_misses = 0;
+    u64 transit_fast_hits = 0, transit_fast_misses = 0;
+    u64 tex_fast_verify_checks = 0;
+    std::array<u64, 4> tex_fast_verify_mismatches{}; ///< 0:sampler 1:up_to_date 2:is_depth 3:transit
 #if BB_DIAGNOSTICS
     u64 texture_scope_checks = 0, texture_scope_hits = 0;
 #endif
@@ -674,6 +725,19 @@ private:
     /// bbport: position of a write noted for the packet being built (resolved after its Commit).
     static constexpr u64 UnresolvedWrite = ~0ull;
     void ResolvePendingWrites();
+    struct QueuedMemWrite {
+        VAddr begin;
+        VAddr end;
+        u64 position;
+        u8 kind; // 0:unknown/all, 1:WriteData, 2:DmaData, 3:ReleaseMem
+    };
+    std::vector<QueuedMemWrite> pending_mem_writes;
+    VAddr pending_mem_min = ~VAddr{0}, pending_mem_max = 0;
+    void PrunePendingMemWrites();
+    [[nodiscard]] u64 PendingMemWriteOverlapPos(VAddr begin, VAddr end) const noexcept;
+    void VerifyRangeMemWaitPipeline(const Pipeline* first_pipeline, bool is_compute,
+                                    DrawIndirectParams indirect_params = {},
+                                    const PreparedDraw* prepared = nullptr);
     VAddr pending_min = ~VAddr{0}, pending_max = 0; ///< bounds of pending_writes
     u32 pending_checks = 0;
     u64 proxy_samples = 0; ///< texture bindings that read a scene proxy (statistics)
