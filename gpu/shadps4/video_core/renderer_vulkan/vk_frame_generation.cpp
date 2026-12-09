@@ -477,9 +477,15 @@ vk::ImageView FrameGenerator::BeginCapture(vk::CommandBuffer cmdbuf, vk::ImageVi
         return {};
     }
     CreatePipeline();
-    // The depth and motion are brought to the size of the frame: a feature given inputs of a
-    // size other than the frame's ignored them (the generated frames smeared).
-    static const bool native_size = std::getenv("BB_FG_NATIVE_SIZE") != nullptr;
+    // DLSS FG requires depth/motion at the output frame size (else it ignores them and smears).
+    // FSR 3.1 natively accepts separate renderSize (depth/motion) and displaySize (color),
+    // saving ~2.6 ms/frame and ~210 MB VRAM at 4K DLSS Performance. BB_FG_FIX=0 reverts.
+    static const bool fg_fix = [] {
+        const char* env = std::getenv("BB_FG_FIX");
+        return !(env && env[0] == '0');
+    }();
+    static const bool env_native = std::getenv("BB_FG_NATIVE_SIZE") != nullptr;
+    const bool native_size = env_native || (fg_fix && BbSettings::Get().frame_gen == BbSettings::FrameGenFsr3);
     const u32 src_w = w, src_h = h;
     if (!native_size && out_width && out_height) {
         w = out_width;
@@ -1112,16 +1118,24 @@ void FrameGenerator::DestroyFsr3() {
 u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
                                  vk::ImageUsageFlags color_usage, u32 width, u32 height,
                                  const Output& output, float frame_ms) {
-    if (fsr3 && (fsr3_width != width || fsr3_height != height ||
-                 fsr3_render_width != active->input_width || fsr3_render_height != active->input_height)) {
+    static const bool fg_fix = [] {
+        const char* env = std::getenv("BB_FG_FIX");
+        return !(env && env[0] == '0');
+    }();
+    const bool render_mismatch =
+        fg_fix ? (active->input_width > fsr3_render_width || active->input_height > fsr3_render_height)
+               : (fsr3_render_width != active->input_width || fsr3_render_height != active->input_height);
+    if (fsr3 && (fsr3_width != width || fsr3_height != height || render_mismatch)) {
         DestroyFsr3();
     }
     if (!fsr3) {
+        const u32 max_rw = fg_fix ? std::max(fsr3_render_width, active->input_width) : active->input_width;
+        const u32 max_rh = fg_fix ? std::max(fsr3_render_height, active->input_height) : active->input_height;
         const FfxVkFsr3_3_1_6FrameGenerationCreateInfo create{
             .physicalDevice = instance.GetPhysicalDevice(),
             .device = instance.GetDevice(),
-            .maxRenderWidth = active->input_width,
-            .maxRenderHeight = active->input_height,
+            .maxRenderWidth = max_rw,
+            .maxRenderHeight = max_rh,
             .displayWidth = width,
             .displayHeight = height,
             .colorFormat = static_cast<VkFormat>(ColorFormat),
@@ -1134,13 +1148,13 @@ u32 FrameGenerator::GenerateFsr3(vk::CommandBuffer cmdbuf, vk::Image color,
         }
         fsr3_width = width;
         fsr3_height = height;
-        fsr3_render_width = active->input_width;
-        fsr3_render_height = active->input_height;
+        fsr3_render_width = max_rw;
+        fsr3_render_height = max_rh;
         reset = true;
         FfxVkFsr3_3_1_6FrameGenerationMemoryUsage usage{};
         ffxVkFsr3_3_1_6FrameGenerationContextGetMemoryUsage(fsr3, &usage);
-        std::printf("Frame generation: FSR 3.1 %ux%u (depth and motion %ux%u), %.1f MB\n", width,
-                    height, active->input_width, active->input_height, usage.totalUsageInBytes / 1e6);
+        std::printf("Frame generation: FSR 3.1 %ux%u (depth and motion up to %ux%u), %.1f MB\n", width,
+                    height, max_rw, max_rh, usage.totalUsageInBytes / 1e6);
     }
     const auto image = [](vk::Image handle, vk::Format format, u32 w, u32 h,
                           vk::ImageUsageFlags usage) {

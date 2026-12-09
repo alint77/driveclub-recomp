@@ -264,9 +264,15 @@ void Swapchain::SetSurfaceProperties() {
 
     // Select number of images in swap chain, we prefer one buffer in the background to work on
     // (bbport: two with frame generation, which presents several images per game frame).
-    // Measured: with V-Sync, 2 images (the minimum) halve the delay of 2x frame generation, but 3x and 4x present several
-    // images per game frame and need a third, or the generated frames are dropped.
-    u32 spare = BbSettings::Get().frame_gen == BbSettings::FrameGenOff ? 1
+    // Measured: with V-Sync (FIFO), 2 images (the minimum) halve the delay of 2x frame generation,
+    // but 3x/4x or non-FIFO modes (Immediate/Mailbox) need a third image so Present pacing sleeps
+    // and double-presents per game frame never starve the render thread. BB_FG_FIX=0 reverts.
+    static const bool fg_fix = [] {
+        const char* env = std::getenv("BB_FG_FIX");
+        return !(env && env[0] == '0');
+    }();
+    const bool fifo = WaitsForDisplay();
+    u32 spare = (BbSettings::Get().frame_gen == BbSettings::FrameGenOff || (fg_fix && !fifo)) ? 1
                 : BbSettings::Get().frame_gen_multiplier.load() >= 3 || BbSettings::Get().frame_gen_auto ? 1 : 0;
     image_count = capabilities.minImageCount + spare;
     if (capabilities.maxImageCount > 0) {

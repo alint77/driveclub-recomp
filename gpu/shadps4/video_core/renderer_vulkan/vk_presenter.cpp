@@ -160,11 +160,20 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, runtime, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
     const u32 num_images = swapchain.GetImageCount();
+    const bool fg_fix = [] {
+        const char* env = std::getenv("BB_FG_FIX");
+        return !(env && env[0] == '0');
+    }();
+    // bbport: keep at least 3 internal presentation frames (4 when FG is active) even if V-Sync
+    // uses 2 swapchain images, so the Present thread's pacing sleep never starves GetRenderFrame().
+    const u32 num_frames =
+        fg_fix ? std::max<u32>(num_images, BbSettings::Get().frame_gen != BbSettings::FrameGenOff ? 4u : 3u)
+               : num_images;
     const vk::Device device = instance.GetDevice();
 
     // Create presentation frames.
-    present_frames.resize(num_images);
-    for (u32 i = 0; i < num_images; i++) {
+    present_frames.resize(num_frames);
+    for (u32 i = 0; i < num_frames; i++) {
         Frame& frame = present_frames[i];
         frame.id = i;
         auto fence = Check<"create present done fence">(
@@ -178,7 +187,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     fsr_settings.rcas_attenuation =
         static_cast<float>(EmulatorSettings.GetRcasAttenuation() / 1000.f);
 
-    fsr_pass.Create(device, instance.GetAllocator(), num_images);
+    fsr_pass.Create(device, instance.GetAllocator(), num_frames);
     // bbport: frames are composed in RGBA8 (what frame generation reads and writes) and
     // blitted into the swapchain's format.
     pp_pass.Create(device, FrameGenerator::ColorFormat);
@@ -199,7 +208,7 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     // bbport: the overlay draws over every presented image, generated ones included: its
     // vertex buffers must not be reused while one of them is still drawn.
     BbOverlay::Init(instance, hdr_output ? FrameGenerator::ColorFormat : swapchain.GetSurfaceFormat().format,
-                    num_images * (FrameGenerator::MaxGenerated + 1));
+                    num_frames * (FrameGenerator::MaxGenerated + 1));
 
     frame_generator = std::make_unique<FrameGenerator>(instance, draw_scheduler);
     neural = std::make_unique<NeuralRendering>(instance, draw_scheduler);
@@ -763,6 +772,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         runtime.FlushBarriers();
     }
     BbFrame::NoteOutput(image_size.width, image_size.height);
+    last_game_output_w.store(image_size.width, std::memory_order_relaxed);
+    last_game_output_h.store(image_size.height, std::memory_order_relaxed);
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
 
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
@@ -1096,10 +1107,19 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     u32 generated = is_reusing_frame ? 0 : frame->generated_count;
     const auto entered = std::chrono::steady_clock::now();
     auto start = entered;
+    static const bool fg_fix = [] {
+        const char* env = std::getenv("BB_FG_FIX");
+        return !(env && env[0] == '0');
+    }();
+    static std::chrono::steady_clock::time_point last_present_exit{};
+    const double queue_idle_ms =
+        last_present_exit.time_since_epoch().count() != 0
+            ? std::chrono::duration<double, std::milli>(entered - last_present_exit).count()
+            : 100.0;
     // bbport: the deliberate waiting in this frame, and the wait for the source on the GPU. Both
     // are the pacer working as designed, so neither may count as the presenter being busy.
     double slept_ms = 0.0;
-    if (!is_reusing_frame && is_game_frame) {
+    if ((!fg_fix || !generated) && !is_reusing_frame && is_game_frame) {
         const double ms =
             std::chrono::duration<double, std::milli>(start - last_game_present).count();
         if (ms > 1.0 && ms < 100.0) {
@@ -1107,7 +1127,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         }
         last_game_present = start;
     }
-    const auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+    auto step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
         std::chrono::duration<double, std::milli>(game_frame_ms / (generated + 1)));
     // The game must never wait for generated frames: when every frame is in use (the GPU
     // thread would block on the next one, and the game on its GPU work: Uncharted 3 asserts
@@ -1127,8 +1147,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                         .count();
     };
     // A game frame that arrives early must not bunch its frames up behind the last one shown:
-    // the first of them waits one step after it.
-    if (generated && !BbSettings::Get().fg_pacing_gpu.load(std::memory_order_relaxed) &&
+    // the first of them waits one step after it. (When fg_fix is on, wait for GPU completion
+    // first so Standard pacing anchors `start` at actual GPU finish rather than pre-wait CPU entry.)
+    if (!fg_fix && generated && !BbSettings::Get().fg_pacing_gpu.load(std::memory_order_relaxed) &&
         g_last_shown.time_since_epoch().count() != 0) {
         const auto earliest = g_last_shown + step;
         if (start < earliest && earliest - start < std::chrono::milliseconds(50)) {
@@ -1151,14 +1172,40 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     // the CPU reached this point, so the spacing follows the game's rendered cadence and not the presenter's jitter.
     static std::chrono::steady_clock::time_point last_completed{}, last_real_shown{};
     static double completion_ms = 16.7;
+    const bool present_behind = fg_fix && generated && (source_wait_ms < 0.2) && (queue_idle_ms < 0.5);
     if (!is_reusing_frame && is_game_frame) {
-        if (last_completed.time_since_epoch().count() != 0) {
+        if (present_behind) {
+            // Completed frame was already queued and ready before Present() entered: pacer is
+            // sleeping slower than the GPU/game. Gently pull interval down to lock onto true cadence
+            // instead of ratcheting upward on our own sleeps.
+            game_frame_ms = std::max(2.0, game_frame_ms.load(std::memory_order_relaxed) * 0.94);
+            completion_ms = std::max(2.0, completion_ms * 0.94);
+        } else if (last_completed.time_since_epoch().count() != 0) {
             const double ms = std::chrono::duration<double, std::milli>(paced - last_completed).count();
             if (ms > 1.0 && ms < 100.0) {
                 completion_ms += (ms - completion_ms) * 0.1;
+                if (fg_fix && generated) {
+                    const double cur = game_frame_ms.load(std::memory_order_relaxed);
+                    game_frame_ms = cur + (ms - cur) * 0.1;
+                }
             }
         }
         last_completed = paced;
+        if (fg_fix && generated) {
+            last_game_present = paced;
+            step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double, std::milli>(game_frame_ms.load(std::memory_order_relaxed) / (generated + 1)));
+        }
+    }
+    if (fg_fix && generated && !BbSettings::Get().fg_pacing_gpu.load(std::memory_order_relaxed)) {
+        start = paced;
+        if (g_last_shown.time_since_epoch().count() != 0) {
+            const auto earliest = g_last_shown + step;
+            if (start < earliest && earliest - start < std::chrono::milliseconds(50)) {
+                wait_until(earliest);
+                start = earliest;
+            }
+        }
     }
     const bool gpu_pacing = BbSettings::Get().fg_pacing_gpu.load(std::memory_order_relaxed) && generated &&
                             !is_reusing_frame && is_game_frame;
@@ -1225,7 +1272,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         return;
     }
     if (!is_reusing_frame && is_game_frame) {
-        last_real_shown = std::chrono::steady_clock::now();   // the anchor of GPU timing pacing
+        last_real_shown = fg_fix ? presented_generated : std::chrono::steady_clock::now();   // the anchor of GPU timing pacing
+        last_present_exit = std::chrono::steady_clock::now();
     }
     if (!is_reusing_frame && is_game_frame) {
         // The presenter's own cost: acquire, copy and vkQueuePresent for every image. The waits
@@ -1498,6 +1546,7 @@ void Presenter::UpdateFrameGenLimit(bool wanted, double work_ms) {
 }
 
 bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool notify_launcher) {
+    const auto present_began = std::chrono::steady_clock::now();
     if (!swapchain.AcquireNextImage()) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
         if (!swapchain.AcquireNextImage()) {
@@ -1738,7 +1787,11 @@ bool Presenter::PresentImage(Frame* frame, vk::Image image, bool last, bool noti
             samples = 0;
         }
     }
-    g_last_shown = std::chrono::steady_clock::now();
+    static const bool fg_fix = [] {
+        const char* env = std::getenv("BB_FG_FIX");
+        return !(env && env[0] == '0');
+    }();
+    g_last_shown = fg_fix ? present_began : std::chrono::steady_clock::now();
     return true;
 }
 
@@ -1796,6 +1849,21 @@ void Presenter::SetExpectedGameSize(s32 width, s32 height) {
         expected_frame_width = static_cast<s32>(height * expected_ratio);
     } else {
         expected_frame_height = static_cast<s32>(width / expected_ratio);
+    }
+    // bbport: when Frame Generation is active and presenter FSR1 upscaling is off, run the
+    // internal frame + FG pass at the game's output resolution (e.g. 1080p/1440p) rather than
+    // upscaling to a 4K desktop BEFORE optical flow & interpolation. Swapchain blit scales to panel.
+    static const bool fg_fix = [] {
+        const char* env = std::getenv("BB_FG_FIX");
+        return !(env && env[0] == '0');
+    }();
+    if (fg_fix && frame_generator && frame_generator->Wanted() && !fsr_settings.enable) {
+        const u32 gw = last_game_output_w.load(std::memory_order_relaxed);
+        const u32 gh = last_game_output_h.load(std::memory_order_relaxed);
+        if (gw >= 640 && gh >= 360 && (gw < expected_frame_width || gh < expected_frame_height)) {
+            expected_frame_width = std::min(expected_frame_width, gw);
+            expected_frame_height = std::min(expected_frame_height, gh);
+        }
     }
 }
 
