@@ -18,7 +18,8 @@ layout(push_constant) uniform Constants {
     vec2 size;              // render pixels
     vec2 scale;             // output scale: 1 for pixels, 1 / size for screen fractions
     float use_stencil;      // 1: the stencil view is real
-    float use_object;       // 1: fuse Driveclub object vectors and highlight-aware camera flow
+    float use_object;       // 1: fuse Driveclub object vectors and highlight-aware camera flow;
+                            // 2: object_tex is the scene's finished motion (pixels of src_size)
     vec2 jitter;            // this frame's viewport shift in pixels (x right, y down)
 };
 
@@ -28,6 +29,26 @@ void main() {
         return;
     }
     const ivec2 src = ivec2(min((vec2(pixel) + 0.5) / size * src_size, src_size - 1.0));
+    if (use_object > 1.5) {
+        vec2 scene_motion = texelFetch(object_tex, src, 0).rg / src_size * size;
+        // The windscreen wipers have no mark of their own, so they get the road's motion. In the
+        // cockpit (its stencil at the top and the bottom of the picture), whatever is this close
+        // without being marked moves with the car.
+        if (use_stencil > 0.5) {
+            const float near = jitter.x; // with a finished motion
+            const bool close = texelFetch(depth_tex, src, 0).r * 2.0 > near; // within 2 m
+            if (close && (texelFetch(mask_tex, src, 0).r & 130u) == 0u) {
+                const ivec2 last = ivec2(src_size) - 1;
+                const uint top = texelFetch(mask_tex, ivec2(last.x / 2, last.y / 50), 0).r;
+                const uint bottom = texelFetch(mask_tex, ivec2(last.x / 2, last.y - last.y / 50), 0).r;
+                if ((top & bottom & 128u) != 0u) {
+                    scene_motion = vec2(0.0);
+                }
+            }
+        }
+        imageStore(motion_img, pixel, vec4(scene_motion * scale, 0.0, 0.0));
+        return;
+    }
     const float depth = max(texelFetch(depth_tex, src, 0).r, 1e-7);
     // Depth was rasterised through a shifted viewport: the unjittered position, and no jitter
     // in the motion vectors.

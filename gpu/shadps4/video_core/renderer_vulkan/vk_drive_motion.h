@@ -29,12 +29,13 @@ public:
 
     /// Records the motion pass: `depth_view` (depth, General) into `motion_view` (RG16F, General).
     /// `mask_view` is the stencil of the same depth (the player's car moves with the camera), or
-    /// `depth_view` itself when there is none.
+    /// `depth_view` itself when there is none. `finished`: `object_view` is the upscaler's motion of
+    /// this frame (src_width x src_height, pixels), only resampled.
     void Record(vk::CommandBuffer cmdbuf, vk::ImageView depth_view, vk::ImageView mask_view,
                 vk::ImageView motion_view,
                 u32 width, u32 height, u32 src_width, u32 src_height, bool normalized,
                 vk::ImageView object_view = {}, vk::ImageView color_view = {},
-                std::array<float, 2> jitter = {});
+                std::array<float, 2> jitter = {}, bool finished = false);
 
     /// Row-vector clip space matrices for the frame generator.
     void ClipTransforms(std::array<float, 16>& view_to_clip,

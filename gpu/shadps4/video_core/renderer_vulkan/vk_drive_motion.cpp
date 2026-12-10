@@ -163,21 +163,21 @@ bool DriveMotion::ClipToPrevious(std::array<float, 16>& out) const {
 void DriveMotion::Record(vk::CommandBuffer cmdbuf, vk::ImageView depth_view,
                          vk::ImageView mask_view, vk::ImageView motion_view, u32 width, u32 height, u32 src_width,
                          u32 src_height, bool normalized, vk::ImageView object_view,
-                         vk::ImageView color_view, std::array<float, 2> jitter) {
+                         vk::ImageView color_view, std::array<float, 2> jitter, bool finished) {
     Push push{};
     ClipToPrevious(push.clip_to_prev_clip);
     push.size = {float(width), float(height)};
     push.src_size = {float(src_width), float(src_height)};
-    // DLSS Frame Generation takes screen fractions (its scale is 1); FSR takes pixels.
+    // Frame generators take pixels; screen fractions are only for BB_FG_MV_FRACTION.
     push.scale = normalized ? std::array<float, 2>{1.0f / float(width), 1.0f / float(height)}
                             : std::array<float, 2>{1.0f, 1.0f};
-    push.jitter = jitter;
+    push.jitter = finished ? std::array<float, 2>{Near(), 0.0f} : jitter;
     const vk::DescriptorImageInfo depth_info{.imageView = depth_view,
                                              .imageLayout = vk::ImageLayout::eGeneral};
     const vk::DescriptorImageInfo motion_info{.imageView = motion_view,
                                               .imageLayout = vk::ImageLayout::eGeneral};
     push.use_stencil = mask_view != depth_view ? 1.0f : 0.0f;
-    push.use_object = object_view && color_view ? 1.0f : 0.0f;
+    push.use_object = object_view && finished ? 2.0f : object_view && color_view ? 1.0f : 0.0f;
     const vk::DescriptorImageInfo mask_info{.imageView = mask_view,
                                             .imageLayout = vk::ImageLayout::eGeneral};
     const vk::DescriptorImageInfo object_info{

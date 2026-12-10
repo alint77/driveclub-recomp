@@ -19,6 +19,7 @@
 #include "video_core/host_shaders/frame_gen_obj_pick_comp.h"
 #include "video_core/host_shaders/frame_gen_ui_comp.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
+#include "video_core/renderer_vulkan/vk_dlssg_turing.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
@@ -234,12 +235,16 @@ FrameGenerator::FrameGenerator(const Instance& instance_, Scheduler& scheduler_)
     }
     if (settings.frame_gen == BbSettings::FrameGenDlss && dlss_max < 1) {
         const Dlss* dlss = Dlss::Get();
+        const std::string turing = DlssgTuring::Problem();
         std::printf("Frame generation: DLSS Frame Generation unavailable (%s); using FSR 3.1\n",
                     !dlss ? "driveclub_dlss.dll and nvngx_dlss.dll are not installed"
                     : !dlss->Available() ? "DLSS is unavailable on this system"
+                    : !turing.empty()    ? turing.c_str()
                                          : "GeForce RTX 40 or newer, nvngx_dlssg.dll and a "
                                            "current driver are needed");
-        settings.frame_gen_problem = "DLSS Frame Generation needs a GeForce RTX 40 or newer";
+        settings.frame_gen_problem =
+            turing.empty() ? "DLSS Frame Generation needs a GeForce RTX 40 or newer"
+                           : "DLSS Frame Generation on an RTX 20 needs its kernel pack (see the log)";
         settings.frame_gen = BbSettings::FrameGenFsr3;
     }
     if (settings.frame_gen != BbSettings::FrameGenOff) {
@@ -1018,7 +1023,7 @@ u32 FrameGenerator::Generate(vk::CommandBuffer cmdbuf, vk::Image color, vk::Imag
     }
     static const bool flow_enabled = std::getenv("BB_FG_FLOW") != nullptr;
     if (with_hudless && flow_enabled) {
-        ComputeFlow(cmdbuf, hudless_view, width, height, provider == BbSettings::FrameGenDlss);
+        ComputeFlow(cmdbuf, hudless_view, width, height, false);
     } else {
         prev_valid = false;
     }

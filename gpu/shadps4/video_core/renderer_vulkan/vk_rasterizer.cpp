@@ -2088,7 +2088,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         fg_capture_pending = false;
         if (fg_depth) {
             const u64 display_address = regs.color_buffers[0].Address();
-            upscaler->CaptureFrameGen(fg_depth, display_address);
+            const auto& depth_size = texture_cache.GetImage(fg_depth).info.size;
+            upscaler->CaptureFrameGen(fg_depth, display_address,
+                                      drive_aa->TakeMotion(depth_size.width, depth_size.height));
             upscaler->CaptureHudless(cb_descs[0].first, display_address);
         }
         fg_depth = {};

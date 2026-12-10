@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Frame generation, optical flow: the finest flow, as the vectors of the generator (pixels of
-// the vector image, or screen fractions).
+// the vector image; screen fractions are not used any more).
 #version 450
 #extension GL_EXT_samplerless_texture_functions : require
 
@@ -15,7 +15,7 @@ layout(push_constant) uniform Constants {
     ivec2 flow_size;
     vec2 pic_size;
     float zero;       // 1: no previous picture
-    float normalized; // 1: screen fractions (DLSS), 0: pixels (FSR)
+    float normalized; // 1: screen fractions, 0: pixels (FSR and DLSS)
 };
 
 void main() {

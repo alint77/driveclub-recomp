@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <utility>
 #include <chrono>
 #include <memory>
 
@@ -93,6 +94,13 @@ public:
     /// Upscales `color` to the output size; the draw then samples the result (Redirect).
     void OnComposite(VideoCore::ImageId color);
 
+    /// This frame's motion vectors (RG16F, General layout, pixels, previous minus current, no jitter):
+    /// the world's, the player's car's and the other cars'. Once per frame; null without.
+    [[nodiscard]] vk::ImageView TakeMotion(u32 w, u32 h) {
+        const bool fresh = std::exchange(motion_fresh, false);
+        return fresh && motion_view && w == width && h == height ? *motion_view : vk::ImageView{};
+    }
+
     /// The last upscaled picture (RGBA16F, General layout; the caller knows it was made this
     /// frame): HDR output reads the scene from it.
     [[nodiscard]] bool UpscaledResult(vk::Image& image, u32& w, u32& h) const {
@@ -163,6 +171,7 @@ private:
     FfxVkPortableUpscaleContext* context = nullptr;
     VideoCore::UniqueImage motion_image, result_image;
     vk::UniqueImageView motion_view, result_view;
+    bool motion_fresh = false; ///< motion_image is of a frame TakeMotion has not seen
     /// DLSS writes here when the result is sharpened into result_image afterwards.
     VideoCore::UniqueImage raw_image;
     vk::UniqueImageView raw_view;

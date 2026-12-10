@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "video_core/renderer_vulkan/vk_dlss.h"
+#include "video_core/renderer_vulkan/vk_dlssg_turing.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -163,6 +164,8 @@ void Dlss::AppendDeviceExtensions(vk::Instance instance, vk::PhysicalDevice phys
     if (properties.vendorID != 0x10de) {
         return impl->Disable("not an NVIDIA GPU");
     }
+    // Before NGX is asked what this GPU supports.
+    DlssgTuring::Enable(ExecutableDirectory(), physical);
     u32 count{};
     const VkExtensionProperties* required{};
     if (!impl->api->DeviceExtensions(instance, physical, &count, &required)) {
@@ -187,7 +190,8 @@ void Dlss::Initialize(vk::Instance instance, vk::PhysicalDevice physical, vk::De
     impl->initialized = true;
     if (!impl->api->Initialize(instance, physical, device,
                                VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
-                               VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr)) {
+                               DlssgTuring::Wrap(
+                                   VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr))) {
         return impl->Disable("NVIDIA NGX initialization failed (update the GPU driver)");
     }
     impl->available = true;
@@ -266,6 +270,7 @@ bool Dlss::CreateFrameGen(vk::CommandBuffer command, const FrameGenDesc& desc) {
         return false;
     }
     impl->frame_gen.reset();
+    DlssgTuring::SetOutputSize(desc.width, desc.height);
     const BbDlssgFeature feature{desc.width, desc.height, static_cast<VkFormat>(desc.format),
                                  desc.render_width, desc.render_height};
     if (!impl->api->FrameGenCreate(command, &feature)) {
@@ -300,7 +305,9 @@ bool Dlss::EvaluateFrameGen(vk::CommandBuffer command, const FrameGenFrame& fram
                 sizeof(parameters.clip_to_prev_clip));
     std::memcpy(parameters.prev_clip_to_clip, frame.prev_clip_to_clip.data(),
                 sizeof(parameters.prev_clip_to_clip));
-    return impl->api->FrameGenEvaluate(command, &parameters) != 0;
+    const bool evaluated = impl->api->FrameGenEvaluate(command, &parameters) != 0;
+    DlssgTuring::Flush(command);
+    return evaluated;
 }
 
 void Dlss::ReleaseFrameGen() {

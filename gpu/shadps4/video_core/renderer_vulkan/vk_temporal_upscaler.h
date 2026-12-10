@@ -48,7 +48,8 @@ public:
         frame_generator = generator;
     }
     /// Frame generation: the scene depth and (still) motion of this frame, taken before the game's UI.
-    void CaptureFrameGen(VideoCore::ImageId depth_id, u64 address);
+    /// `scene_motion`: DriveAA::TakeMotion at the depth's size, or null.
+    void CaptureFrameGen(VideoCore::ImageId depth_id, u64 address, vk::ImageView scene_motion);
     /// Frame generation: the picture before the game's UI (the display buffer, before the UI draws).
     void CaptureHudless(VideoCore::ImageId color, u64 address);
 

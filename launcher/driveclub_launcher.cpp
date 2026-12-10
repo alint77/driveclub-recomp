@@ -1436,7 +1436,7 @@ void BuildModel() {
   g_fgen = seg(L"Frame generation (experimental)",
                L"Adds a generated frame between each two real ones, so motion looks 2 to 4 times as smooth.\n"
                L"\x2022 FSR 3.1 (2x): any graphics card.\n"
-               L"\x2022 DLSS (2x): GeForce RTX 40 series or newer. DLSS (3x) and (4x): RTX 50 series.\n"
+               L"\x2022 DLSS (2x): GeForce RTX 40 series or newer (RTX 20 with the dlssg_sm75 kernel pack). DLSS (3x) and (4x): RTX 50 series.\n"
                L"\x2022 DLSS (Auto): picks the multiplier that keeps the display's refresh rate.\n"
                L"Note: it adds a little delay and can smear fast motion.\n"
                L"Tip: best when the game already runs at 45 FPS or more; use the Unlocked frame rate with it.",

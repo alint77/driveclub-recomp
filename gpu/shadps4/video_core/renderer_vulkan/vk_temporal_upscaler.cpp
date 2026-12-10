@@ -2040,7 +2040,8 @@ bool TemporalUpscaler::RecordDlss(vk::CommandBuffer cmdbuf, const Dlss::Resource
     return ok;
 }
 
-void TemporalUpscaler::CaptureFrameGen(VideoCore::ImageId depth_id, u64 address) {
+void TemporalUpscaler::CaptureFrameGen(VideoCore::ImageId depth_id, u64 address,
+                                       vk::ImageView scene_motion) {
     if (!frame_generator || !frame_generator->Wanted() || frame_generator->Paused() || !depth_id) {
         return;
     }
@@ -2068,13 +2069,31 @@ void TemporalUpscaler::CaptureFrameGen(VideoCore::ImageId depth_id, u64 address)
         const bool dlss = BbSettings::Get().frame_gen == BbSettings::FrameGenDlss;
         const bool have_camera = drive_motion->Ready();
         if (have_camera) {
-            // DLSS takes screen fractions (its scale is 1), FSR takes pixels.
+            // Both take pixels of the motion image. (As screen fractions, DLSS-G's own division by the
+            // size left no motion at all: it blended the two frames. BB_FG_MV_FRACTION=1: that.)
+            static const bool fractions = std::getenv("BB_FG_MV_FRACTION") != nullptr;
             // FSR 3.1 finds the motion itself and was cleaner (no ghosts on the cars) with no
             // vectors from the game than with the camera's (BB_FG_CAMERA_MV=1: the camera's).
             static const bool camera_vectors = std::getenv("BB_FG_CAMERA_MV") != nullptr;
             if (dlss || camera_vectors) {
                 const auto size = frame_generator->InputSize();
-                drive_motion->Record(cmdbuf, depth_view, stencil_view, motion, size[0], size[1], w, h, dlss);
+                // The upscaler's vectors know the cars (and the cockpit, which moves with the
+                // camera); from the camera alone those move like the road beneath them.
+                // BB_FG_OBJECT_MV=0: the camera's.
+                static const bool object_vectors = [] {
+                    const char* env = std::getenv("BB_FG_OBJECT_MV");
+                    return !(env && env[0] == '0');
+                }();
+                const bool finished = object_vectors && scene_motion;
+                drive_motion->Record(cmdbuf, depth_view, stencil_view, motion, size[0], size[1], w, h,
+                                     dlss && fractions,
+                                     finished ? scene_motion : vk::ImageView{}, {}, {}, finished);
+                static int reported = -1;
+                if (reported != int(finished)) {
+                    reported = int(finished);
+                    std::puts(finished ? "Frame generation: the cars' motion vectors are used"
+                                       : "Frame generation: motion vectors of the camera only");
+                }
             } else {
                 frame_generator->ZeroMotion(cmdbuf);
             }
