@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "video_core/renderer_vulkan/vk_dlss.h"
+#include "video_core/renderer_vulkan/vk_dlss_turing.h"
 #include "video_core/renderer_vulkan/vk_dlssg_turing.h"
 
 #ifdef _WIN32
@@ -166,6 +167,7 @@ void Dlss::AppendDeviceExtensions(vk::Instance instance, vk::PhysicalDevice phys
     }
     // Before NGX is asked what this GPU supports.
     DlssgTuring::Enable(ExecutableDirectory(), physical);
+    DlssTuring::Enable(ExecutableDirectory(), physical);
     u32 count{};
     const VkExtensionProperties* required{};
     if (!impl->api->DeviceExtensions(instance, physical, &count, &required)) {
@@ -190,8 +192,8 @@ void Dlss::Initialize(vk::Instance instance, vk::PhysicalDevice physical, vk::De
     impl->initialized = true;
     if (!impl->api->Initialize(instance, physical, device,
                                VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
-                               DlssgTuring::Wrap(
-                                   VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr))) {
+                               DlssTuring::Wrap(DlssgTuring::Wrap(
+                                   VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr)))) {
         return impl->Disable("NVIDIA NGX initialization failed (update the GPU driver)");
     }
     impl->available = true;
@@ -228,6 +230,7 @@ bool Dlss::CreateFeature(vk::CommandBuffer command, const FeatureDesc& desc) {
         return false;
     }
     impl->feature = desc;
+    DlssTuring::Report();
     return true;
 }
 
