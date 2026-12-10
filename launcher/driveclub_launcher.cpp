@@ -397,6 +397,7 @@ int g_nr_sub[5] = {-1, -1, -1, -1, -1}, nr_saved[5] = {0, 0, 0, 100, 100};  // n
 int g_neural = -1, neural_saved = 0;  // "Neural rendering" toggle (BB_NEURAL), shown when nvngx_dlssnr.dll is in the runtime folder; launcher.ini neural=
 int g_fsrver = -1, fsrver_saved = 0;  // "FSR version" row (BB_UPSCALER fsr3 / fsr4); launcher.ini fsrver=
 int g_dlss_model = -1, dlss_model_saved = 0;  // "DLSS model" row (BB_DLSS_MODEL: auto / e / k / l / m); launcher.ini dlss_model=
+int g_dlssg_preset = -1, dlssg_preset_saved = 0;  // "DLSS frame generation preset" row (BB_DLSSG_PRESET: c / a); launcher.ini dlssg_preset=
 int g_fgpace = -1, fgpace_saved = 0;  // "Frame generation pacing" row (BB_FG_PACING=gpu); launcher.ini fgpace=
 int g_reflex = -1, reflex_saved = 0;  // "NVIDIA Reflex" row (BB_REFLEX); launcher.ini reflex=
 int g_raindrop_res = -1, raindrop_res_saved = 1;                // "Droplet resolution" (BB_RAINDROP_RES: 1 / 2); launcher.ini raindrop_res=
@@ -557,7 +558,7 @@ std::vector<std::wstring> g_user_env;
 void SnapshotUserEnv() {
   for (const wchar_t* name : {L"BB_FPS_LIMIT", L"BB_PRESENT_MODE", L"BB_LANGUAGE", L"BB_AA_SCALE", L"BB_AA", L"BB_FRAME_GEN", L"BB_FRAME_GEN_MULTIPLIER", L"BB_FRAME_GEN_AUTO",
                              L"BB_TEXTURE_REPETITION", L"BB_GEARBOX", L"BB_BRAKE_ASSIST", L"BB_HARDCORE", L"BB_WHEEL_ASSIST",
-                             L"BB_RAINDROP_RES", L"BB_RAINDROP_HQ_FMT", L"BB_SAMPLE_LOCATIONS", L"BB_DLSS_MODEL"}) {
+                             L"BB_RAINDROP_RES", L"BB_RAINDROP_HQ_FMT", L"BB_SAMPLE_LOCATIONS", L"BB_DLSS_MODEL", L"BB_DLSSG_PRESET"}) {
 
     if (GetEnvironmentVariableW(name, nullptr, 0) != 0) g_user_env.push_back(name);
   }
@@ -614,6 +615,8 @@ bool RowHidden(const Ctl& c) {
     if (s >= 0 && &c == &g_c[s]) return g_neural < 0 || g_c[g_neural].sel != 1 || !Exists(g_runtime + L"\\nvngx_dlssnr.dll");
   if (g_fsrver >= 0 && &c == &g_c[g_fsrver]) return g_aa >= 0 && g_c[g_aa].sel != 1;   // only with FSR as the anti-aliasing
   if (g_dlss_model >= 0 && &c == &g_c[g_dlss_model]) return g_aa >= 0 && g_c[g_aa].sel != 2; // only with DLSS as the anti-aliasing
+  if (g_dlssg_preset >= 0 && &c == &g_c[g_dlssg_preset])  // only with DLSS frame generation through the RTX 20 kernel pack
+    return g_fgen < 0 || g_c[g_fgen].sel < 2 || !Exists(g_runtime + L"\\dlssg_sm75");
   if (g_ffb_wave >= 0 && &c == &g_c[g_ffb_wave]) return PhysicsChosen();   // the physics model has no vibrations
   if ((g_up >= 0 && &c == &g_c[g_up]) || (g_sharp >= 0 && &c == &g_c[g_sharp])) return g_aa >= 0 && g_c[g_aa].sel == 0;
   if (g_inres >= 0 && &c == &g_c[g_inres]) return UpscaleActive();
@@ -1441,6 +1444,12 @@ void BuildModel() {
                L"Note: it adds a little delay and can smear fast motion.\n"
                L"Tip: best when the game already runs at 45 FPS or more; use the Unlocked frame rate with it.",
                {L"Off", L"FSR 3.1 (2x)", L"DLSS (2x)", L"DLSS (3x)", L"DLSS (4x)", L"DLSS (Auto)"}, {"@fgen", "", "", "", "", ""}, 0);
+  g_dlssg_preset = seg(L"DLSS frame generation preset",
+                       L"Which of NVIDIA's models makes the generated frames.\n"
+                       L"\x2022 C (faster): the best choice in most cases.\n"
+                       L"\x2022 A (clearer wipers): draws moving wipers properly in rain, but lowers the frame rate.\n"
+                       L"Note: GeForce RTX 20 only. It applies the next time the game starts.",
+                       {L"C (faster)", L"A (clearer wipers)"}, {"@dlssg_preset", ""}, 0);
   g_reflex = seg(L"NVIDIA Reflex",
                  L"Cuts the delay between your input and the picture on GeForce graphics cards (the driver paces the game so it does not queue frames ahead). Worth turning on with frame generation, which adds a frame of delay by itself. On: lower delay. Boost: the lowest, with the graphics card kept at full clocks (uses more power). It does nothing on other graphics cards.",
                  {L"Off", L"On", L"Boost"}, {"@reflex", "", ""}, 0);
@@ -1828,6 +1837,7 @@ void BuildModel() {
   // The cards flow into as many columns as the window width allows (see LayoutPass), on the page of their tab.
   g_cards.push_back({L"FRAME RATE", {g_preset, fps, g_fps_cap}, 0, kTabGraphics});
   if (g_fgen >= 0) g_cards.back().ctls.push_back(g_fgen);
+  if (g_dlssg_preset >= 0) g_cards.back().ctls.push_back(g_dlssg_preset);
   if (g_reflex >= 0) g_cards.back().ctls.push_back(g_reflex);
   if (g_fgpace >= 0) g_cards.back().ctls.push_back(g_fgpace);
   g_cards.push_back({L"RESOLUTION AND WINDOW", {outres, inres, aspect, g_gfx[kGfxDynres], full}, 0, kTabGraphics});
@@ -1989,6 +1999,7 @@ void LoadSettings() {
     if (line.rfind("fgpace=", 0) == 0) fgpace_saved = atoi(line.substr(7).c_str());
     if (line.rfind("fsrver=", 0) == 0) fsrver_saved = atoi(line.substr(7).c_str());
     if (line.rfind("dlss_model=", 0) == 0) dlss_model_saved = atoi(line.substr(11).c_str());
+    if (line.rfind("dlssg_preset=", 0) == 0) dlssg_preset_saved = atoi(line.substr(13).c_str());
     if (line.rfind("neural=", 0) == 0) neural_saved = atoi(line.substr(7).c_str());
     static const char* const nr_keys[5] = {"neural_model=", "neural_style=", "neural_stage=", "neural_strength=", "neural_scale="};
     for (int k = 0; k < 5; ++k)
@@ -2209,6 +2220,7 @@ void LoadSettings() {
   if (g_fgpace >= 0) g_c[g_fgpace].sel = fgpace_saved == 1 ? 1 : 0;
   if (g_fsrver >= 0 && fsrver_saved >= 0 && fsrver_saved <= 2) g_c[g_fsrver].sel = fsrver_saved;
   if (g_dlss_model >= 0 && dlss_model_saved >= 0 && dlss_model_saved <= 4) g_c[g_dlss_model].sel = dlss_model_saved;
+  if (g_dlssg_preset >= 0) g_c[g_dlssg_preset].sel = dlssg_preset_saved == 1 ? 1 : 0;
   if (g_neural >= 0) g_c[g_neural].sel = neural_saved == 1 ? 1 : 0;
   for (int k = 0; k < 5; ++k)
     if (g_nr_sub[k] >= 0) g_c[g_nr_sub[k]].sel = (std::clamp)(nr_saved[k], k == 4 ? 25 : 0, k < 3 ? 2 : k == 3 ? 200 : 100);
@@ -2397,6 +2409,7 @@ bool SaveSettings() {
     ini << "triggers=" << (g_triggers >= 0 ? g_c[g_triggers].sel : 0) << "\r\n";
     ini << "fsrver=" << (g_fsrver >= 0 ? g_c[g_fsrver].sel : 0) << "\r\n";
     if (g_dlss_model >= 0) ini << "dlss_model=" << g_c[g_dlss_model].sel << "\r\n";
+    if (g_dlssg_preset >= 0) ini << "dlssg_preset=" << g_c[g_dlssg_preset].sel << "\r\n";
     ini << "neural=" << (g_neural >= 0 ? g_c[g_neural].sel : 0) << "\r\n";
     for (int k = 0; k < 5; ++k) {
       static const char* const nr_keys[5] = {"neural_model=", "neural_style=", "neural_stage=", "neural_strength=", "neural_scale="};
@@ -3873,6 +3886,8 @@ std::wstring StartGame(HANDLE* process = nullptr) {
       SetEnvironmentVariableW(L"BB_FRAME_GEN_MULTIPLIER", f == 2 ? L"2" : f == 3 ? L"3" : f >= 4 ? L"4" : nullptr);
     if (f == 5 && !UserEnv(L"BB_FRAME_GEN_AUTO")) SetEnvironmentVariableW(L"BB_FRAME_GEN_AUTO", L"1");
   }
+  if (g_dlssg_preset >= 0 && !UserEnv(L"BB_DLSSG_PRESET"))
+    SetEnvironmentVariableW(L"BB_DLSSG_PRESET", g_c[g_dlssg_preset].sel == 1 ? L"a" : L"c");
 
   // Disable VK_LAYER_AMD_switchable_graphics_1 (from old AMD drivers) which hangs Vulkan init on hybrid laptops
   // AMD drivers and causes silent hangs at Vulkan device creation on
